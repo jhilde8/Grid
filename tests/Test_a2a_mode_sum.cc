@@ -775,9 +775,13 @@ struct WSet
 struct Diff
 {
   double ref   = 0.0;
+  double normB = 0.0;
   double refB  = 0.0;
   double gemm  = 0.0;
   double kern  = 0.0;
+  double gemmB = 0.0;
+  double kernG = 0.0;
+  std::vector<double> uRef, uB;
 };
 
 int main(int argc, char *argv[])
@@ -931,6 +935,9 @@ int main(int argc, char *argv[])
   std::vector<ComplexD> loopGemm((size_t)nBatch * loopWords);
   std::vector<ComplexD> loopKern((size_t)nBatch * loopWords);
 
+  ms.Compute(nmom, batches, A2AModeSumStep2::LoopGemm);
+  ms.Compute(nmom, batches, A2AModeSumStep2::LoopKernel);
+
   std::array<double, 2> tGemm = {}, tKern = {};
   ms.Compute(nmom, batches, A2AModeSumStep2::LoopGemm, &tGemm);
   acceleratorCopyFromDevice(loopDev.data(), loopGemm.data(), loopGemm.size() * sizeof(ComplexD));
@@ -967,6 +974,10 @@ int main(int argc, char *argv[])
 
   // ---------------- reference loops and comparison ----------------
   Diff diff[2];
+  for (auto &d : diff) {
+    d.uRef.assign(nTime, 0.0);
+    d.uB.assign(nTime, 0.0);
+  }
   double tRefA = 0.0, tRefB = 0.0;
   for (int a = 0; a < nTh; a++)
   for (int f = 0; f < 2; f++)
@@ -1008,10 +1019,15 @@ int main(int argc, char *argv[])
           size_t idx = b * loopWords + ((x * nsc + ci) * nmom + pm) * nsc + ai;
           ComplexD rA = sA()(s1, s2)(c1, c2);
           ComplexD rB = sB()(s1, s2)(c1, c2);
-          diff[f].ref  += norm2(rA);
-          diff[f].refB += norm2(rB - rA);
-          diff[f].gemm += norm2(loopGemm[idx] - rA);
-          diff[f].kern += norm2(loopKern[idx] - rA);
+          diff[f].ref     += norm2(rA);
+          diff[f].normB   += norm2(rB);
+          diff[f].refB    += norm2(rB - rA);
+          diff[f].gemm    += norm2(loopGemm[idx] - rA);
+          diff[f].kern    += norm2(loopKern[idx] - rA);
+          diff[f].gemmB   += norm2(loopGemm[idx] - rB);
+          diff[f].kernG   += norm2(loopKern[idx] - loopGemm[idx]);
+          diff[f].uRef[u] += norm2(rA);
+          diff[f].uB[u]   += norm2(rB - rA);
         }
       }
     }
@@ -1022,16 +1038,26 @@ int main(int argc, char *argv[])
 
   bool pass = true;
   for (int f = 0; f < 2; f++) {
-    grid.GlobalSum(diff[f].ref);
-    grid.GlobalSum(diff[f].refB);
-    grid.GlobalSum(diff[f].gemm);
-    grid.GlobalSum(diff[f].kern);
-    double relB = std::sqrt(diff[f].refB / diff[f].ref);
-    double relG = std::sqrt(diff[f].gemm / diff[f].ref);
-    double relK = std::sqrt(diff[f].kern / diff[f].ref);
-    std::cout << GridLogMessage << "[" << sets[f].name << "] norm2_ref = " << diff[f].ref
-              << "  rel refB = " << relB << "  rel gemm = " << relG
-              << "  rel kern = " << relK << std::endl;
+    for (double *v : {&diff[f].ref, &diff[f].normB, &diff[f].refB, &diff[f].gemm,
+                      &diff[f].kern, &diff[f].gemmB, &diff[f].kernG})
+      grid.GlobalSum(*v);
+    grid.GlobalSumVector(diff[f].uRef.data(), nTime);
+    grid.GlobalSumVector(diff[f].uB.data(), nTime);
+    double relB  = std::sqrt(diff[f].refB / diff[f].ref);
+    double relG  = std::sqrt(diff[f].gemm / diff[f].ref);
+    double relK  = std::sqrt(diff[f].kern / diff[f].ref);
+    double relGB = std::sqrt(diff[f].gemmB / diff[f].normB);
+    double relKG = std::sqrt(diff[f].kernG / diff[f].normB);
+    std::cout << GridLogMessage << "[" << sets[f].name << "] norm2 refA = " << diff[f].ref
+              << "  norm2 refB = " << diff[f].normB << std::endl;
+    std::cout << GridLogMessage << "[" << sets[f].name << "] vs refA:  refB " << relB
+              << "  gemm " << relG << "  kern " << relK << std::endl;
+    std::cout << GridLogMessage << "[" << sets[f].name << "] vs refB:  gemm " << relGB
+              << "  kern-gemm " << relKG << std::endl;
+    for (int u = 0; u < nTime; u++)
+      std::cout << GridLogMessage << "[" << sets[f].name << "]   u = " << u
+                << " (delta " << dmin + u << ")  refB vs refA "
+                << std::sqrt(diff[f].uB[u] / diff[f].uRef[u]) << std::endl;
     pass = pass && diff[f].ref > 0.0 && relB < 1e-10 && relG < 1e-10 && relK < 1e-10;
   }
   GRID_ASSERT(pass);
