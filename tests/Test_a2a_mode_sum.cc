@@ -41,6 +41,14 @@ See the full license in the file "LICENSE" in the top level distribution directo
           then closed against the raw dense W at each site's own time.
     gemm  A2AModeSum::Compute with LoopGemm
     kern  A2AModeSum::Compute with LoopKernel
+    brute the defining double sum written out on the host, one site at a
+          time with peekLocalSite: rows i are the V low modes and the V
+          high block at th, columns k the W fields, M's column for k taken
+          at the site's own time t. No packs, GEMMs or lane handling.
+
+  The test passes on gemm and kern against brute. refA and refB are
+  printed against brute too; route A is known to disagree with route B
+  (2026-12), and brute decides which one is right.
 
   The module bodies are copied verbatim (execute() plus the dimension
   logic of setup()); only the Hadrons plumbing is replaced: par() is a
@@ -782,6 +790,11 @@ struct Diff
   double gemmB = 0.0;
   double kernG = 0.0;
   std::vector<double> uRef, uB;
+  double cRef  = 0.0;
+  double cA    = 0.0;
+  double cB    = 0.0;
+  double cG    = 0.0;
+  double cK    = 0.0;
 };
 
 int main(int argc, char *argv[])
@@ -971,6 +984,13 @@ int main(int argc, char *argv[])
       xOf[p * nSimd + lane] = (int)x;
     }
   }
+  std::vector<int> plOf(nSpace * nSimd);
+  for (size_t pl = 0; pl < nSpace * nSimd; pl++) plOf[xOf[pl]] = (int)pl;
+
+  std::vector<LatticeView<vobj>> vView, wView[2];
+  for (auto &fld : V) vView.push_back(fld.View(CpuRead));
+  for (int f = 0; f < 2; f++)
+    for (auto &fld : *sets[f].W) wView[f].push_back(fld.View(CpuRead));
 
   // ---------------- reference loops and comparison ----------------
   Diff diff[2];
@@ -1031,7 +1051,71 @@ int main(int argc, char *argv[])
         }
       }
     }
+
+    std::vector<int> rowsV;
+    for (int i = 0; i < nLow; i++) rowsV.push_back(i);
+    for (int h = 0; h < nHit; h++)
+    for (int sc = 0; sc < nsc; sc++)
+      rowsV.push_back(nLow + (h * nt + thList[a]) * nsc + sc);
+    const int K = (int)ws.W->size();
+
+    for (int u = 0; u < nTime; u++) {
+      size_t b = (size_t)((a * 2 + f) * nTime + u);
+      int    t = ((thList[a] + dmin + u) % nt + nt) % nt;
+      std::vector<int> colsM(K);
+      for (int k = 0; k < K; k++)
+        colsM[k] = (k < ws.nLowW) ? k
+                 : ws.nLowW + (((k - ws.nLowW) / nsc) * nt + t) * nsc + (k - ws.nLowW) % nsc;
+
+      for (size_t x = 0; x < plOf.size(); x++) {
+        Coordinate lc(Nd);
+        Lexicographic::CoorFromIndex(lc, (int64_t)x, ldims);
+        lc[Tp] = t;
+
+        std::vector<sobj> vx(nI), wx(K);
+        for (int i = 0; i < nI; i++) peekLocalSite(vx[i], vView[rowsV[i]], lc);
+        for (int k = 0; k < K; k++)  peekLocalSite(wx[k], wView[f][k], lc);
+
+        ComplexD L[Ns][Nc][Ns][Nc] = {};
+        for (int i = 0; i < nI; i++) {
+          ComplexD tmp[Ns][Nc] = {};
+          for (int k = 0; k < K; k++) {
+            ComplexD m = M(i, colsM[k]);
+            for (int s2 = 0; s2 < Ns; s2++)
+            for (int c2 = 0; c2 < Nc; c2++)
+              tmp[s2][c2] += m * conjugate(wx[k]()(s2)(c2));
+          }
+          for (int s1 = 0; s1 < Ns; s1++)
+          for (int c1 = 0; c1 < Nc; c1++)
+          for (int s2 = 0; s2 < Ns; s2++)
+          for (int c2 = 0; c2 < Nc; c2++)
+            L[s1][c1][s2][c2] += vx[i]()(s1)(c1) * tmp[s2][c2];
+        }
+
+        int pl = plOf[x], p = pl / nSimd, lane = pl % nSimd;
+        auto sA = extractLane(lane, matA[u * nSpace + p]);
+        auto sB = extractLane(lane, matB[u * nSpace + p]);
+        for (int s1 = 0; s1 < Ns; s1++)
+        for (int s2 = 0; s2 < Ns; s2++)
+        for (int c1 = 0; c1 < Nc; c1++)
+        for (int c2 = 0; c2 < Nc; c2++) {
+          int ai = s1 * Nc + c1;
+          int ci = s2 * Nc + c2;
+          size_t idx = b * loopWords + ((x * nsc + ci) * nmom + pm) * nsc + ai;
+          ComplexD rC = L[s1][c1][s2][c2];
+          diff[f].cRef += norm2(rC);
+          diff[f].cA   += norm2(ComplexD(sA()(s1, s2)(c1, c2)) - rC);
+          diff[f].cB   += norm2(ComplexD(sB()(s1, s2)(c1, c2)) - rC);
+          diff[f].cG   += norm2(loopGemm[idx] - rC);
+          diff[f].cK   += norm2(loopKern[idx] - rC);
+        }
+      }
+    }
   }
+
+  for (auto &vw : vView) vw.ViewClose();
+  for (int f = 0; f < 2; f++)
+    for (auto &vw : wView[f]) vw.ViewClose();
 
   std::cout << GridLogMessage << "t_refA = " << tRefA * 1e-6 << " s, t_refB = "
             << tRefB * 1e-6 << " s" << std::endl;
@@ -1039,7 +1123,8 @@ int main(int argc, char *argv[])
   bool pass = true;
   for (int f = 0; f < 2; f++) {
     for (double *v : {&diff[f].ref, &diff[f].normB, &diff[f].refB, &diff[f].gemm,
-                      &diff[f].kern, &diff[f].gemmB, &diff[f].kernG})
+                      &diff[f].kern, &diff[f].gemmB, &diff[f].kernG,
+                      &diff[f].cRef, &diff[f].cA, &diff[f].cB, &diff[f].cG, &diff[f].cK})
       grid.GlobalSum(*v);
     grid.GlobalSumVector(diff[f].uRef.data(), nTime);
     grid.GlobalSumVector(diff[f].uB.data(), nTime);
@@ -1058,11 +1143,17 @@ int main(int argc, char *argv[])
       std::cout << GridLogMessage << "[" << sets[f].name << "]   u = " << u
                 << " (delta " << dmin + u << ")  refB vs refA "
                 << std::sqrt(diff[f].uB[u] / diff[f].uRef[u]) << std::endl;
-    pass = pass && diff[f].ref > 0.0 && relB < 1e-10 && relG < 1e-10 && relK < 1e-10;
+    double cA = std::sqrt(diff[f].cA / diff[f].cRef);
+    double cB = std::sqrt(diff[f].cB / diff[f].cRef);
+    double cG = std::sqrt(diff[f].cG / diff[f].cRef);
+    double cK = std::sqrt(diff[f].cK / diff[f].cRef);
+    std::cout << GridLogMessage << "[" << sets[f].name << "] vs brute: refA " << cA
+              << "  refB " << cB << "  gemm " << cG << "  kern " << cK << std::endl;
+    pass = pass && diff[f].cRef > 0.0 && cG < 1e-10 && cK < 1e-10;
   }
   GRID_ASSERT(pass);
 
-  std::cout << GridLogMessage << "A2A mode sum: references and A2AModeSum agree." << std::endl;
+  std::cout << GridLogMessage << "A2A mode sum: A2AModeSum agrees with the brute-force loop." << std::endl;
 
   ms.Deallocate();
   Grid_finalize();
