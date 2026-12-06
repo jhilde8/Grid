@@ -795,6 +795,8 @@ struct Diff
   double cB    = 0.0;
   double cG    = 0.0;
   double cK    = 0.0;
+  double pRef  = 0.0;
+  double pDiff = 0.0;
 };
 
 int main(int argc, char *argv[])
@@ -1007,13 +1009,13 @@ int main(int argc, char *argv[])
     std::vector<SpinColourMatrix_v> matA, matB;
     double t0;
 
+    std::vector<FermionField> outA;
     t0 = usecond();
-    {
-      std::vector<FermionField> out;
-      NewPixW(out, *ws.W, M, {thList[a], dmax, dmin, true, false, ws.nLowW, nI, siteBlock, modeBlock});
-      NewVxW(matA, V, out, {thList[a], dmin, dmax, false, true, nLow, thList[a]});
-    }
+    NewPixW(outA, *ws.W, M, {thList[a], dmax, dmin, true, false, ws.nLowW, nI, siteBlock, modeBlock});
+    NewVxW(matA, V, outA, {thList[a], dmin, dmax, false, true, nLow, thList[a]});
     tRefA += usecond() - t0;
+    std::vector<LatticeView<vobj>> oView;
+    for (auto &fld : outA) oView.push_back(fld.View(CpuRead));
 
     t0 = usecond();
     {
@@ -1085,6 +1087,13 @@ int main(int argc, char *argv[])
             for (int c2 = 0; c2 < Nc; c2++)
               tmp[s2][c2] += m * conjugate(wx[k]()(s2)(c2));
           }
+          sobj po;
+          peekLocalSite(po, oView[i], lc);
+          for (int s2 = 0; s2 < Ns; s2++)
+          for (int c2 = 0; c2 < Nc; c2++) {
+            diff[f].pRef  += norm2(tmp[s2][c2]);
+            diff[f].pDiff += norm2(conjugate(ComplexD(po()(s2)(c2))) - tmp[s2][c2]);
+          }
           for (int s1 = 0; s1 < Ns; s1++)
           for (int c1 = 0; c1 < Nc; c1++)
           for (int s2 = 0; s2 < Ns; s2++)
@@ -1111,6 +1120,7 @@ int main(int argc, char *argv[])
         }
       }
     }
+    for (auto &vw : oView) vw.ViewClose();
   }
 
   for (auto &vw : vView) vw.ViewClose();
@@ -1124,7 +1134,8 @@ int main(int argc, char *argv[])
   for (int f = 0; f < 2; f++) {
     for (double *v : {&diff[f].ref, &diff[f].normB, &diff[f].refB, &diff[f].gemm,
                       &diff[f].kern, &diff[f].gemmB, &diff[f].kernG,
-                      &diff[f].cRef, &diff[f].cA, &diff[f].cB, &diff[f].cG, &diff[f].cK})
+                      &diff[f].cRef, &diff[f].cA, &diff[f].cB, &diff[f].cG, &diff[f].cK,
+                      &diff[f].pRef, &diff[f].pDiff})
       grid.GlobalSum(*v);
     grid.GlobalSumVector(diff[f].uRef.data(), nTime);
     grid.GlobalSumVector(diff[f].uB.data(), nTime);
@@ -1149,6 +1160,8 @@ int main(int argc, char *argv[])
     double cK = std::sqrt(diff[f].cK / diff[f].cRef);
     std::cout << GridLogMessage << "[" << sets[f].name << "] vs brute: refA " << cA
               << "  refB " << cB << "  gemm " << cG << "  kern " << cK << std::endl;
+    std::cout << GridLogMessage << "[" << sets[f].name << "] route A step 1: PixW vs brute "
+              << "conj(sum_k M W^*) " << std::sqrt(diff[f].pDiff / diff[f].pRef) << std::endl;
     pass = pass && diff[f].cRef > 0.0 && cG < 1e-10 && cK < 1e-10;
   }
   GRID_ASSERT(pass);
