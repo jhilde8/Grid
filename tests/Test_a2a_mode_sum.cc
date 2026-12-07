@@ -797,6 +797,7 @@ struct Diff
   double cK    = 0.0;
   double pRef  = 0.0;
   double pDiff = 0.0;
+  double pNoConj = 0.0;
 };
 
 int main(int argc, char *argv[])
@@ -1093,6 +1094,7 @@ int main(int argc, char *argv[])
           for (int c2 = 0; c2 < Nc; c2++) {
             diff[f].pRef  += norm2(tmp[s2][c2]);
             diff[f].pDiff += norm2(conjugate(ComplexD(po()(s2)(c2))) - tmp[s2][c2]);
+            diff[f].pNoConj += norm2(ComplexD(po()(s2)(c2)) - tmp[s2][c2]);
           }
           for (int s1 = 0; s1 < Ns; s1++)
           for (int c1 = 0; c1 < Nc; c1++)
@@ -1135,7 +1137,7 @@ int main(int argc, char *argv[])
     for (double *v : {&diff[f].ref, &diff[f].normB, &diff[f].refB, &diff[f].gemm,
                       &diff[f].kern, &diff[f].gemmB, &diff[f].kernG,
                       &diff[f].cRef, &diff[f].cA, &diff[f].cB, &diff[f].cG, &diff[f].cK,
-                      &diff[f].pRef, &diff[f].pDiff})
+                      &diff[f].pRef, &diff[f].pDiff, &diff[f].pNoConj})
       grid.GlobalSum(*v);
     grid.GlobalSumVector(diff[f].uRef.data(), nTime);
     grid.GlobalSumVector(diff[f].uB.data(), nTime);
@@ -1161,7 +1163,8 @@ int main(int argc, char *argv[])
     std::cout << GridLogMessage << "[" << sets[f].name << "] vs brute: refA " << cA
               << "  refB " << cB << "  gemm " << cG << "  kern " << cK << std::endl;
     std::cout << GridLogMessage << "[" << sets[f].name << "] route A step 1: PixW vs brute "
-              << "conj(sum_k M W^*) " << std::sqrt(diff[f].pDiff / diff[f].pRef) << std::endl;
+              << "conj(sum_k M W^*) " << std::sqrt(diff[f].pDiff / diff[f].pRef)
+              << "  without conj " << std::sqrt(diff[f].pNoConj / diff[f].pRef) << std::endl;
     pass = pass && diff[f].cRef > 0.0 && cG < 1e-10 && cK < 1e-10;
   }
   GRID_ASSERT(pass);
