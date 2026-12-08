@@ -60,7 +60,9 @@ See the full license in the file "LICENSE" in the top level distribution directo
   (nLowS low modes, 0 by default as in the strange loader). Both are dense
   on the V_l row side. Every batch of both types and two hadron times goes
   through one Compute call, so the W grouping (two K) and the chunking
-  (maxBatches below the batch count) are both exercised. The default window
+  (maxBatches below the batch count) are both exercised, and the default
+  row block (3) splits both the V low modes and the V high block, so the
+  accumulation over row blocks is exercised too. The default window
   wraps through t = nt-1 -> 0 for the first hadron time.
 
   The meson fields are independent random matrices per p, which is all
@@ -72,7 +74,7 @@ See the full license in the file "LICENSE" in the top level distribution directo
   Usage:
     Test_a2a_mode_sum --grid 8.8.8.16 --mpi 2.1.1.1 \
                       --nlow 4 --nlows 0 --nhit 2 --nmom 2 \
-                      --dmin 0 --dmax 3 --max-batches 3
+                      --dmin 0 --dmax 3 --max-batches 3 --row-block 3
 */
 
 #include <Grid/Grid.h>
@@ -826,6 +828,7 @@ int main(int argc, char *argv[])
   int dmin       = OptInt(argv, argv + argc, "--dmin",        0);
   int dmax       = OptInt(argv, argv + argc, "--dmax",        3);
   int maxBatches = OptInt(argv, argv + argc, "--max-batches", 3);
+  int rowBlock   = OptInt(argv, argv + argc, "--row-block",   3);
   int siteBlock  = OptInt(argv, argv + argc, "--site-block",  4);
   int modeBlock  = OptInt(argv, argv + argc, "--mode-block",  8);
 
@@ -891,6 +894,7 @@ int main(int argc, char *argv[])
   A2AModeSumSizes sz;
   sz.nLowV      = nLow;
   sz.nHighV     = nHit * nsc;
+  sz.maxRows    = rowBlock;
   sz.maxK       = std::max(nWl, nWs);
   sz.maxNmom    = nmom;
   sz.maxBatches = maxBatches;
@@ -930,9 +934,9 @@ int main(int argc, char *argv[])
   const size_t loopWords = (size_t)ms.nxyz * ms.Nsc * ms.Nsc * nmom;
   deviceVector<ComplexD> loopDev((size_t)nBatch * loopWords);
 
-  std::vector<int> rows(nI);
-  std::iota(rows.begin(), rows.end(), 0);
   std::vector<ModeSum::Batch> batches;
+  std::vector<std::vector<int>> batchCols;
+  std::vector<int> batchMF;
   for (int a = 0; a < nTh; a++)
   for (int f = 0; f < 2; f++)
   for (int u = 0; u < nTime; u++) {
@@ -944,20 +948,34 @@ int main(int argc, char *argv[])
     for (int h = 0; h < nHit; h++)
     for (int sc = 0; sc < nsc; sc++)
       cols.push_back(nLowW + (h * nt + t) * nsc + sc);
-    ms.CutMesonField(b, a * 2 + f, rows, cols);
+    batchCols.push_back(cols);
+    batchMF.push_back(a * 2 + f);
     batches.push_back({t, a, f, b, loopDev.data() + b * loopWords});
   }
+
+  // Every row block: cut each batch's stack to the block's meson-field
+  // rows (low rows first, the high block after nLow), then add it in.
+  auto build = [&](A2AModeSumStep2 step2, std::array<double, 2> *timings) {
+    std::vector<ModeSum::RowBlock> blocks = ms.RowBlocks(rowBlock);
+    for (size_t ib = 0; ib < blocks.size(); ib++) {
+      const ModeSum::RowBlock &rb = blocks[ib];
+      std::vector<int> rows(rb.n);
+      for (int r = 0; r < rb.n; r++) rows[r] = (rb.high ? nLow : 0) + rb.i0 + r;
+      for (int b = 0; b < nBatch; b++) ms.CutMesonField(b, batchMF[b], rows, batchCols[b]);
+      ms.Compute(nmom, rb, batches, ib > 0, step2, timings);
+    }
+  };
 
   std::vector<ComplexD> loopGemm((size_t)nBatch * loopWords);
   std::vector<ComplexD> loopKern((size_t)nBatch * loopWords);
 
-  ms.Compute(nmom, batches, A2AModeSumStep2::LoopGemm);
-  ms.Compute(nmom, batches, A2AModeSumStep2::LoopKernel);
+  build(A2AModeSumStep2::LoopGemm, nullptr);
+  build(A2AModeSumStep2::LoopKernel, nullptr);
 
   std::array<double, 2> tGemm = {}, tKern = {};
-  ms.Compute(nmom, batches, A2AModeSumStep2::LoopGemm, &tGemm);
+  build(A2AModeSumStep2::LoopGemm, &tGemm);
   acceleratorCopyFromDevice(loopDev.data(), loopGemm.data(), loopGemm.size() * sizeof(ComplexD));
-  ms.Compute(nmom, batches, A2AModeSumStep2::LoopKernel, &tKern);
+  build(A2AModeSumStep2::LoopKernel, &tKern);
   acceleratorCopyFromDevice(loopDev.data(), loopKern.data(), loopKern.size() * sizeof(ComplexD));
 
   std::cout << GridLogMessage << "[gemm] step 1 " << tGemm[0] * 1e-3 << " ms, step 2 "

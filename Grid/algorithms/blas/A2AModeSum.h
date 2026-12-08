@@ -51,16 +51,22 @@ NAMESPACE_BEGIN(Grid);
   Two steps per batch:
 
     1. Mid_p[x][c][i] = sum_k Pi_p[i][k] conj(W_k^c(x))       (GEMM, k = K)
-    2. L_p^{ac}(x)    = sum_i V_i^a(x) Mid_p[x][c][i]         (per site)
+    2. L_p^{ac}(x)   += sum_i V_i^a(x) Mid_p[x][c][i]         (per site)
 
-  Step 1 is split by V rows into a low (i < nLowV) and a high part, each a
-  batched GEMM over the batch list. Step 2 is then the sum of a low and a
-  high contribution, which is what lets V low be packed once and shared by
-  every hadron time while only the high block changes with th. Step 2
-  comes in two variants kept for timing:
+  Row blocking. i is external in step 1 and the reduction of step 2, so
+  it is blocked: a row block is a range of the V low modes or of the V
+  high block, each Compute call runs one row block, and step 2 adds into
+  the loop (accumulate) from the second block on. Pi and Mid hold one row
+  block, which bounds the two largest buffers; the V and W packs stay
+  whole and a row block is a pointer offset into them, so nothing is
+  repacked per block. One low block plus one high block is the plain
+  low/high split. The block size maxRows comes from the caller, which
+  drives the loop over RowBlocks, as A2AMesonField does for A2ASpatialSum.
+
+  Step 2 comes in two variants kept for timing:
 
     LoopGemm    batched GEMM over (batch, site), M = Nsc, N = Nsc*nmom,
-                K = nLowV then nHighV accumulated on top
+                K = rows of the block
     LoopKernel  one accelerator_for over the same output, plain sums
 
   The resident objects, each its own device buffer, are
@@ -69,22 +75,17 @@ NAMESPACE_BEGIN(Grid);
     VHigh_bufs[v]     the V high block of one hadron time
     W_bufs[w]         one W set (light, strange), conjugated
     MF_bufs[m]        one whole meson-field stack as read from disk
-    PiL_bufs[pi]      a stack cut to one (t, th) pair, rows i <  nLowV
-    PiH_bufs[pi]      the same cut, rows i >= nLowV
+    Pi_bufs[pi]       a stack cut to one (t, th) pair and one row block
 
   and a batch names the ones it reads by index (vIndex, wIndex, piIndex).
-  The caller decides what each index holds, e.g. the V high block of th in
-  VHigh_bufs[th % nVHigh] as the hadron-time window slides.
 
   Memory layout (all C row-major, Nsc = 12 for a SpinColourVector):
     VLow_buf      [nt][nxyz][nLowV][Nsc]            site-major
     VHigh_bufs[v] [nt][nxyz][nHighV][Nsc]           site-major
     W_bufs[w]     [nt][K][nxyz][Nsc]                conjugated
     MF_bufs[m]    [p][rows][cols]                   verbatim from host
-    PiL_bufs[pi]  [p][nLowV][K]
-    PiH_bufs[pi]  [p][nHighV][K]
-    MidL_buf      [b][nxyz][Nsc][nmom][nLowV]       step-1 output, low rows
-    MidH_buf      [b][nxyz][Nsc][nmom][nHighV]      step-1 output, high rows
+    Pi_bufs[pi]   [p][n][K]                         n rows of the block
+    Mid_buf       [b][nxyz][Nsc][nmom][n]           step-1 output
     loop          [nxyz][Nsc][nmom][Nsc]            caller's, loop[x][c][p][a]
 
   These layouts let both steps run through gemmBatched with its fixed
@@ -93,11 +94,39 @@ NAMESPACE_BEGIN(Grid);
   counts differ), so batches are grouped by wIndex, one GEMM each.
 
   Usage: Allocate once. PackVLow once, PackW once per W set, PackVHigh per
-  hadron-time block, LoadMesonField per hadron time (the whole stack is
-  reused for every operator time), CutMesonField per (t, th) pair, then
-  Compute with the batch list. The caller owns the loop storage, so it can
-  keep a window of loops resident across Compute calls for the closer.
-  Deallocate undoes Allocate.
+  hadron time, LoadMesonField per hadron time (the whole stack is reused
+  for every operator time). Then per chunk of batches and per row block:
+  CutMesonField with the block's rows and the batch's columns, then
+  Compute, accumulating after the first block. Deallocate undoes Allocate.
+
+  Closer
+
+  Close contracts two loop slices L1, L2 at the same operator time and site
+  with a Gamma pair, the four structures of A2AFourQuarkContractionMT:
+
+    sort0  tr(A) tr(B)                  A = L1 G1_mu, B = L2 G2_mu
+    sort1  tr(A B)
+    sort2  tr_c[ tr_s(A) tr_s(B) ]
+    sort3  tr_s[ tr_c(A) tr_c(B) ]
+
+  summed over the components mu of each Gamma pair and over the local
+  sites. Every Gamma is a signed permutation in spin, so A is read from L1
+  through a column table and never formed. Loop 2 carries either the same
+  nmom as loop 1 (paired p with p) or nmom = 1 (broadcast to every p).
+
+  A pair names its operator time t (local), tau = t_op - t_K and a tsep
+  index; the result accumulates in a device slab kept for the whole job,
+
+    corr_slab     [nt][nTau][nSep][maxNmom][nPairs][4]
+
+  with nTau = max tsep + 1. CloseRing then reduces it over the spatial
+  ranks and gathers it along t, as A2ASpatialSum::SumRing does, giving
+  [nt_global][nTau][nSep][maxNmom][nPairs][4] on every rank. t_K is
+  t_op - tau, taken mod nt_global by the caller.
+
+  Usage: AllocateClose once (Gamma pairs, tseps; zeroes the slab), Close
+  per chunk of loop pairs, CloseRing at the end. ZeroClose clears the slab
+  for another trajectory.
 */
 
 enum class A2AModeSumStep2 { LoopGemm, LoopKernel };
@@ -106,6 +135,7 @@ struct A2AModeSumSizes
 {
   int nLowV;      // V low modes
   int nHighV;     // V high modes at one hadron time
+  int maxRows;    // largest row block; sizes Pi and Mid
   int maxK;       // largest W set, low + dense high
   int maxNmom;    // meson fields per stack
   int maxBatches; // batches run together; sets the step-1 output size
@@ -136,37 +166,42 @@ public:
     scalar *loop;
   };
 
+  // n rows from i0 of the V low modes, or of the V high block when high.
+  // Pi is cut to the same rows.
+  struct RowBlock
+  {
+    bool high;
+    int  i0;
+    int  n;
+  };
+
   GridBase *grid;
   int nt, nxyz, Nsc;
-  int nI;
   A2AModeSumSizes sz;
 
   // Sizes recorded by the packs: K of each W set and each cut stack, the
-  // stack depth of each cut, and the shape of each whole stack.
-  std::vector<int> wK, piK, piNmom;
+  // rows and stack depth of each cut, and the shape of each whole stack.
+  std::vector<int> wK, piK, piRows, piNmom;
   std::vector<int> mfRows, mfCols, mfNmom;
 
   deviceVector<scalar>              VLow_buf;
   std::vector<deviceVector<scalar>> VHigh_bufs;
   std::vector<deviceVector<scalar>> W_bufs;
   std::vector<deviceVector<scalar>> MF_bufs;
-  std::vector<deviceVector<scalar>> PiL_bufs;
-  std::vector<deviceVector<scalar>> PiH_bufs;
-  deviceVector<scalar>              MidL_buf;
-  deviceVector<scalar>              MidH_buf;
+  std::vector<deviceVector<scalar>> Pi_bufs;
+  deviceVector<scalar>              Mid_buf;
 
   // Base pointer of each indexed buffer, on device, so the table-building
   // kernels can resolve a batch's indices. The buffers never move after
   // Allocate, so these are written once.
-  deviceVector<scalar *> VHigh_base, W_base, PiL_base, PiH_base;
+  deviceVector<scalar *> VHigh_base, W_base, Pi_base;
 
   // gemmBatched pointer tables, named after the buffer they point into.
   // Step 1 has one entry per batch, step 2 (Site) one per (batch, site).
   // gemmBatched takes the batch count from the table size, so each is
   // resized to the call's count.
-  deviceVector<scalar *> PiL_ptrs, PiH_ptrs, W_ptrs, MidL_ptrs, MidH_ptrs;
-  deviceVector<scalar *> VLowSite_ptrs, VHighSite_ptrs;
-  deviceVector<scalar *> MidLSite_ptrs, MidHSite_ptrs, LoopSite_ptrs;
+  deviceVector<scalar *> Pi_ptrs, W_ptrs, Mid_ptrs;
+  deviceVector<scalar *> VSite_ptrs, MidSite_ptrs, LoopSite_ptrs;
 
   deviceVector<Batch> batch_buf;
   deviceVector<int>   cutRows_buf, cutCols_buf;
@@ -175,30 +210,84 @@ public:
   deviceVector<int>  t_map;
   deviceVector<int>  xyz_map;
 
-  A2AModeSum() : grid(nullptr), nt(0), nxyz(0), Nsc(0), nI(0), sz{}, map_grid(nullptr) {}
+  // One closer input: two loop slices (layout as Batch::loop) at local
+  // operator time t, written to slab entry (t, tau, sep).
+  struct ClosePair
+  {
+    int           t;
+    int           tau;
+    int           sep;
+    const scalar *loop1;
+    const scalar *loop2;
+  };
+
+  // Column s of Gamma has one nonzero entry, value[s] (+-1 or +-i), at row
+  // row[s], so L G at column (s, c) is L at column (row[s], c) times value[s].
+  struct GammaColumns
+  {
+    int    row[Ns];
+    scalar value[Ns];
+  };
+
+  // L G of one loop slice at one site and p: L is element (0, 0) and cs the
+  // column stride of loop[x][c][p][a]. Element (r, (s, c)) read on demand.
+  struct GammaLoop
+  {
+    const scalar *L;
+    size_t        cs;
+    GammaColumns  G;
+    accelerator_inline scalar operator()(int r, int s, int c) const
+    {
+      return L[(size_t)(G.row[s] * Nc + c) * cs + r] * G.value[s];
+    }
+  };
+
+  // ng Gamma components over nPairs pairs; pair ig owns components
+  // gOff[ig] .. gOff[ig+1]-1.
+  int ng, nPairs, nTau, nSep;
+  std::vector<int>           tseps;
+  deviceVector<GammaColumns> gamma1_buf, gamma2_buf;
+  deviceVector<int>          gOff_buf;
+  deviceVector<ClosePair>    pair_buf;
+
+  // part_buf [b][x][p][g][4] per-site terms, corr_slab as above, tile_buf
+  // the Pt-slot panel of CloseRing.
+  deviceVector<scalar> part_buf, corr_slab, tile_buf;
+
+  A2AModeSum() : grid(nullptr), nt(0), nxyz(0), Nsc(0), sz{}, map_grid(nullptr),
+                 ng(0), nPairs(0), nTau(0), nSep(0) {}
 
   void Deallocate(void)
   {
     grid = nullptr; map_grid = nullptr;
-    nt = 0; nxyz = 0; Nsc = 0; nI = 0;
+    nt = 0; nxyz = 0; Nsc = 0;
     sz = A2AModeSumSizes{};
-    for (auto *v : {&wK, &piK, &piNmom, &mfRows, &mfCols, &mfNmom}) v->clear();
-    for (auto *v : {&VHigh_bufs, &W_bufs, &MF_bufs, &PiL_bufs, &PiH_bufs}) {
+    for (auto *v : {&wK, &piK, &piRows, &piNmom, &mfRows, &mfCols, &mfNmom}) v->clear();
+    for (auto *v : {&VHigh_bufs, &W_bufs, &MF_bufs, &Pi_bufs}) {
       v->clear(); v->shrink_to_fit();
     }
-    for (auto *v : {&VLow_buf, &MidL_buf, &MidH_buf}) {
+    for (auto *v : {&VLow_buf, &Mid_buf}) {
       v->resize(0); v->shrink_to_fit();
     }
-    for (auto *v : {&VHigh_base, &W_base, &PiL_base, &PiH_base,
-                    &PiL_ptrs, &PiH_ptrs, &W_ptrs, &MidL_ptrs, &MidH_ptrs,
-                    &VLowSite_ptrs, &VHighSite_ptrs,
-                    &MidLSite_ptrs, &MidHSite_ptrs, &LoopSite_ptrs}) {
+    for (auto *v : {&VHigh_base, &W_base, &Pi_base, &Pi_ptrs, &W_ptrs, &Mid_ptrs,
+                    &VSite_ptrs, &MidSite_ptrs, &LoopSite_ptrs}) {
       v->resize(0); v->shrink_to_fit();
     }
     for (auto *v : {&cutRows_buf, &cutCols_buf, &t_map, &xyz_map}) {
       v->resize(0); v->shrink_to_fit();
     }
     batch_buf.resize(0); batch_buf.shrink_to_fit();
+
+    ng = 0; nPairs = 0; nTau = 0; nSep = 0;
+    tseps.clear();
+    for (auto *v : {&gamma1_buf, &gamma2_buf}) {
+      v->resize(0); v->shrink_to_fit();
+    }
+    for (auto *v : {&part_buf, &corr_slab, &tile_buf}) {
+      v->resize(0); v->shrink_to_fit();
+    }
+    gOff_buf.resize(0); gOff_buf.shrink_to_fit();
+    pair_buf.resize(0); pair_buf.shrink_to_fit();
   }
 
   // Same decode as A2ASpatialSum::BuildSiteMap: for each (outer site, SIMD
@@ -252,13 +341,12 @@ public:
   }
 
   // Size every buffer once. The step-1 output dominates the device cost,
-  // at maxBatches * nxyz * Nsc * maxNmom * (nLowV + nHighV) scalars.
+  // at maxBatches * nxyz * Nsc * maxNmom * maxRows scalars.
   void Allocate(GridBase *_grid, const A2AModeSumSizes &_sz)
   {
     grid = _grid;
     sz   = _sz;
-    nI   = sz.nLowV + sz.nHighV;
-    GRID_ASSERT(sz.nLowV >= 0 && sz.nHighV > 0);
+    GRID_ASSERT(sz.nLowV >= 0 && sz.nHighV > 0 && sz.maxRows > 0);
     GRID_ASSERT(sz.maxK > 0 && sz.maxNmom > 0 && sz.maxBatches > 0);
     GRID_ASSERT(sz.nVHigh > 0 && sz.nW > 0 && sz.nMF > 0 && sz.nPi > 0);
     GRID_ASSERT(sz.maxMFRows > 0 && sz.maxMFCols > 0);
@@ -278,20 +366,17 @@ public:
     for (auto &b : W_bufs) b.resize(site * sz.maxK);
     MF_bufs.resize(sz.nMF);
     for (auto &b : MF_bufs) b.resize((size_t)sz.maxNmom * sz.maxMFRows * sz.maxMFCols);
-    PiL_bufs.resize(sz.nPi);
-    PiH_bufs.resize(sz.nPi);
-    for (auto &b : PiL_bufs) b.resize((size_t)sz.maxNmom * sz.nLowV * sz.maxK);
-    for (auto &b : PiH_bufs) b.resize((size_t)sz.maxNmom * sz.nHighV * sz.maxK);
-    MidL_buf.resize((size_t)sz.maxBatches * nxyz * Nsc * sz.maxNmom * sz.nLowV);
-    MidH_buf.resize((size_t)sz.maxBatches * nxyz * Nsc * sz.maxNmom * sz.nHighV);
+    Pi_bufs.resize(sz.nPi);
+    for (auto &b : Pi_bufs) b.resize((size_t)sz.maxNmom * sz.maxRows * sz.maxK);
+    Mid_buf.resize((size_t)sz.maxBatches * nxyz * Nsc * sz.maxNmom * sz.maxRows);
 
     PutBases(VHigh_bufs, VHigh_base);
     PutBases(W_bufs,     W_base);
-    PutBases(PiL_bufs,   PiL_base);
-    PutBases(PiH_bufs,   PiH_base);
+    PutBases(Pi_bufs,    Pi_base);
 
     wK.assign(sz.nW, 0);
     piK.assign(sz.nPi, 0);
+    piRows.assign(sz.nPi, 0);
     piNmom.assign(sz.nPi, 0);
     mfRows.assign(sz.nMF, 0);
     mfCols.assign(sz.nMF, 0);
@@ -342,43 +427,55 @@ public:
       acceleratorCopyToDevice(mats[p], MF_bufs[mfIndex].data() + p * words, words * sizeof(scalar));
   }
 
-  // Cut a whole stack to one (t, th) pair: Pi_p[i][k] = MF_p[rows[i]][cols[k]],
-  // rows in V pack order (low, then the high block at th), cols in W pack
-  // order (low, then the high block at t). Rows i < nLowV go to PiL_bufs.
+  // The row blocks of at most iBlock rows: the V low modes, then the V
+  // high block.
+  std::vector<RowBlock> RowBlocks(int iBlock) const
+  {
+    GRID_ASSERT(iBlock > 0 && iBlock <= sz.maxRows);
+    std::vector<RowBlock> blocks;
+    for (int i0 = 0; i0 < sz.nLowV; i0 += iBlock)
+      blocks.push_back({false, i0, std::min(iBlock, sz.nLowV - i0)});
+    for (int i0 = 0; i0 < sz.nHighV; i0 += iBlock)
+      blocks.push_back({true, i0, std::min(iBlock, sz.nHighV - i0)});
+    return blocks;
+  }
+
+  // Cut a whole stack to one (t, th) pair and one row block:
+  // Pi_p[r][k] = MF_p[rows[r]][cols[k]], rows the block's meson-field rows
+  // in V pack order, cols in W pack order (low, then the high block at t).
   void CutMesonField(int piIndex, int mfIndex, const std::vector<int> &rows, const std::vector<int> &cols)
   {
     GRID_ASSERT(piIndex >= 0 && piIndex < sz.nPi);
     GRID_ASSERT(mfIndex >= 0 && mfIndex < sz.nMF && mfNmom[mfIndex] > 0);
+    int n = (int)rows.size();
     int K = (int)cols.size();
-    GRID_ASSERT((int)rows.size() == nI);
+    GRID_ASSERT(n > 0 && n <= sz.maxRows);
     GRID_ASSERT(K > 0 && K <= sz.maxK);
     for (int r : rows) GRID_ASSERT(r >= 0 && r < mfRows[mfIndex]);
     for (int c : cols) GRID_ASSERT(c >= 0 && c < mfCols[mfIndex]);
     piK[piIndex]    = K;
+    piRows[piIndex] = n;
     piNmom[piIndex] = mfNmom[mfIndex];
 
-    FitTable(cutRows_buf, nI);
+    FitTable(cutRows_buf, n);
     FitTable(cutCols_buf, K);
-    acceleratorCopyToDevice(&rows[0], &cutRows_buf[0], nI * sizeof(int));
+    acceleratorCopyToDevice(&rows[0], &cutRows_buf[0], n * sizeof(int));
     acceleratorCopyToDevice(&cols[0], &cutCols_buf[0], K * sizeof(int));
 
     const scalar *mf = MF_bufs[mfIndex].data();
-    scalar *piL = PiL_bufs[piIndex].data();
-    scalar *piH = PiH_bufs[piIndex].data();
+    scalar *pi = Pi_bufs[piIndex].data();
     const int *cr = &cutRows_buf[0];
     const int *cc = &cutCols_buf[0];
-    int    lnI = nI, lL = sz.nLowV, lK = K;
+    int    ln = n, lK = K;
     size_t rowsMF = mfRows[mfIndex], colsMF = mfCols[mfIndex];
-    size_t nout = (size_t)mfNmom[mfIndex] * nI * K;
+    size_t nout = (size_t)mfNmom[mfIndex] * n * K;
 
     accelerator_for(idx, nout, 1, {
       int    k = idx % lK;
       size_t r = idx / lK;
-      int    i = r % lnI;
-      size_t p = r / lnI;
-      scalar v = mf[(p * rowsMF + cr[i]) * colsMF + cc[k]];
-      if (i < lL) piL[(p * lL + i) * lK + k] = v;
-      else        piH[(p * (lnI - lL) + (i - lL)) * lK + k] = v;
+      int    i = r % ln;
+      size_t p = r / ln;
+      pi[idx] = mf[(p * rowsMF + cr[i]) * colsMF + cc[k]];
     });
   }
 
@@ -430,98 +527,85 @@ public:
   }
 
   // Step 1, BLAS column-major, both operands transposed:
-  //   C[m x n] = A^T * B^T,  m = nmom*nPart, n = nxyz*Nsc, k = K
-  //   A = Pi rows of this part, read as C row-major [p][i][K]  (lda = K)
-  //   B = conj W at t,          read as C row-major [K][xyz][sc] (ldb = n)
+  //   C[m x n] = A^T * B^T,  m = nmom*nRows, n = nxyz*Nsc, k = K
+  //   A = Pi of the block, read as C row-major [p][i][K]       (lda = K)
+  //   B = conj W at t,     read as C row-major [K][xyz][sc]    (ldb = n)
   //   C written as C row-major [xyz][sc][p][i]                 (ldc = m)
-  // so per site the output is an nPart x (Nsc*nmom) column-major block
-  // with ld = nPart, which is what LoopGemm reads as its B operand.
-  void Step1(int nmom, int K, int nb)
+  // so per site the output is an nRows x (Nsc*nmom) column-major block
+  // with ld = nRows, which is what LoopGemm reads as its B operand.
+  void Step1(int nmom, int K, int nRows, int nb)
   {
     GridBLAS BLAS;
-    for (auto *v : {&PiL_ptrs, &PiH_ptrs, &W_ptrs, &MidL_ptrs, &MidH_ptrs}) FitTable(*v, nb);
+    for (auto *v : {&Pi_ptrs, &W_ptrs, &Mid_ptrs}) FitTable(*v, nb);
 
-    scalar **piL = &PiL_ptrs[0], **piH = &PiH_ptrs[0], **w = &W_ptrs[0];
-    scalar **mL = &MidL_ptrs[0], **mH = &MidH_ptrs[0];
-    scalar *const *piLb = &PiL_base[0], *const *piHb = &PiH_base[0], *const *wb = &W_base[0];
-    scalar *midL = MidL_buf.data(), *midH = MidH_buf.data();
+    scalar **pi = &Pi_ptrs[0], **w = &W_ptrs[0], **md = &Mid_ptrs[0];
+    scalar *const *pib = &Pi_base[0], *const *wb = &W_base[0];
+    scalar *mid = Mid_buf.data();
     const Batch *bd = &batch_buf[0];
-    size_t tStr  = (size_t)K * nxyz * Nsc;
-    size_t mLStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.nLowV;
-    size_t mHStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.nHighV;
+    size_t tStr = (size_t)K * nxyz * Nsc;
+    size_t mStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.maxRows;
 
     accelerator_for(b, nb, 1, {
-      piL[b] = piLb[bd[b].piIndex];
-      piH[b] = piHb[bd[b].piIndex];
-      w[b]   = wb[bd[b].wIndex] + bd[b].t * tStr;
-      mL[b]  = midL + b * mLStr;
-      mH[b]  = midH + b * mHStr;
+      pi[b] = pib[bd[b].piIndex];
+      w[b]  = wb[bd[b].wIndex] + bd[b].t * tStr;
+      md[b] = mid + b * mStr;
     });
 
-    int n = nxyz * Nsc;
-    if (sz.nLowV > 0)
-      BLAS.gemmBatched(GridBLAS_OP_T, GridBLAS_OP_T, nmom * sz.nLowV, n, K,
-                       scalar(1.0), PiL_ptrs, W_ptrs, scalar(0.0), MidL_ptrs);
-    BLAS.gemmBatched(GridBLAS_OP_T, GridBLAS_OP_T, nmom * sz.nHighV, n, K,
-                     scalar(1.0), PiH_ptrs, W_ptrs, scalar(0.0), MidH_ptrs);
+    BLAS.gemmBatched(GridBLAS_OP_T, GridBLAS_OP_T, nmom * nRows, nxyz * Nsc, K,
+                     scalar(1.0), Pi_ptrs, W_ptrs, scalar(0.0), Mid_ptrs);
     BLAS.synchronise();
   }
 
   // Step 2 as batched GEMM over (batch, site), BLAS column-major:
-  //   C[Nsc x Nsc*nmom] = A * B,  k = nPart
-  //   A = V at (t, xyz), read as C row-major [i][a]           (lda = Nsc)
-  //   B = step-1 block,  read as C row-major [c][p][i]        (ldb = nPart)
+  //   C[Nsc x Nsc*nmom] = A * B,  k = nRows
+  //   A = V rows of the block at (t, xyz), C row-major [i][a]  (lda = Nsc)
+  //   B = step-1 block,  read as C row-major [c][p][i]        (ldb = nRows)
   //   C = loop at xyz,   written as C row-major [c][p][a]     (ldc = Nsc)
-  // The high part accumulates onto the low part with beta = 1.
-  void LoopGemm(int nmom, int nb)
+  // beta = 1 adds onto the earlier row blocks.
+  void LoopGemm(int nmom, const RowBlock &rb, int nb, bool accumulate)
   {
     GridBLAS BLAS;
     size_t nbx = (size_t)nb * nxyz;
-    for (auto *v : {&VLowSite_ptrs, &VHighSite_ptrs, &MidLSite_ptrs, &MidHSite_ptrs, &LoopSite_ptrs})
-      FitTable(*v, nbx);
+    for (auto *v : {&VSite_ptrs, &MidSite_ptrs, &LoopSite_ptrs}) FitTable(*v, nbx);
 
-    scalar **vL = &VLowSite_ptrs[0], **vH = &VHighSite_ptrs[0];
-    scalar **mL = &MidLSite_ptrs[0], **mH = &MidHSite_ptrs[0], **lp = &LoopSite_ptrs[0];
+    scalar **vs = &VSite_ptrs[0], **ms = &MidSite_ptrs[0], **lp = &LoopSite_ptrs[0];
     scalar *const *vhb = &VHigh_base[0];
-    scalar *vlow = VLow_buf.data(), *midL = MidL_buf.data(), *midH = MidH_buf.data();
+    scalar *vlow = VLow_buf.data(), *mid = Mid_buf.data();
     const Batch *bd = &batch_buf[0];
-    int lnxyz = nxyz, lNsc = Nsc, lL = sz.nLowV, lH = sz.nHighV, lnmom = nmom;
-    size_t mLStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.nLowV;
-    size_t mHStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.nHighV;
+    int  lnxyz = nxyz, lNsc = Nsc, lnmom = nmom, ln = rb.n, li0 = rb.i0;
+    int  lW = rb.high ? sz.nHighV : sz.nLowV;
+    bool lhigh = rb.high;
+    size_t mStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.maxRows;
 
     accelerator_for(idx, nbx, 1, {
       int    b   = idx / lnxyz;
       int    x   = idx % lnxyz;
       size_t row = (size_t)bd[b].t * lnxyz + x;
-      vL[idx] = vlow + row * lL * lNsc;
-      vH[idx] = vhb[bd[b].vIndex] + row * lH * lNsc;
-      mL[idx] = midL + b * mLStr + (size_t)x * lNsc * lnmom * lL;
-      mH[idx] = midH + b * mHStr + (size_t)x * lNsc * lnmom * lH;
+      scalar *vb = lhigh ? vhb[bd[b].vIndex] : vlow;
+      vs[idx] = vb + (row * lW + li0) * lNsc;
+      ms[idx] = mid + b * mStr + (size_t)x * lNsc * lnmom * ln;
       lp[idx] = bd[b].loop + (size_t)x * lNsc * lNsc * lnmom;
     });
 
-    int n = Nsc * nmom;
-    if (sz.nLowV > 0)
-      BLAS.gemmBatched(GridBLAS_OP_N, GridBLAS_OP_N, Nsc, n, sz.nLowV,
-                       scalar(1.0), VLowSite_ptrs, MidLSite_ptrs, scalar(0.0), LoopSite_ptrs);
-    BLAS.gemmBatched(GridBLAS_OP_N, GridBLAS_OP_N, Nsc, n, sz.nHighV,
-                     scalar(1.0), VHighSite_ptrs, MidHSite_ptrs,
-                     scalar(sz.nLowV > 0 ? 1.0 : 0.0), LoopSite_ptrs);
+    BLAS.gemmBatched(GridBLAS_OP_N, GridBLAS_OP_N, Nsc, Nsc * nmom, rb.n,
+                     scalar(1.0), VSite_ptrs, MidSite_ptrs,
+                     scalar(accumulate ? 1.0 : 0.0), LoopSite_ptrs);
     BLAS.synchronise();
   }
 
   // Step 2 as one kernel, one thread per output element (b, x, c, p, a),
   // the spin-colour index a on the SIMT lanes. Same output as LoopGemm up
   // to summation order.
-  void LoopKernel(int nmom, int nb)
+  void LoopKernel(int nmom, const RowBlock &rb, int nb, bool accumulate)
   {
     scalar *const *vhb = &VHigh_base[0];
-    scalar *vlow = VLow_buf.data(), *midL = MidL_buf.data(), *midH = MidH_buf.data();
+    scalar *vlow = VLow_buf.data(), *mid = Mid_buf.data();
     const Batch *bd = &batch_buf[0];
-    int lnxyz = nxyz, lNsc = Nsc, lL = sz.nLowV, lH = sz.nHighV, lnmom = nmom;
-    size_t mLStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.nLowV;
-    size_t mHStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.nHighV;
-    size_t nout  = (size_t)nb * nxyz * Nsc * nmom;
+    int  lnxyz = nxyz, lNsc = Nsc, lnmom = nmom, ln = rb.n, li0 = rb.i0;
+    int  lW = rb.high ? sz.nHighV : sz.nLowV;
+    bool lhigh = rb.high, lacc = accumulate;
+    size_t mStr = (size_t)nxyz * Nsc * sz.maxNmom * sz.maxRows;
+    size_t nout = (size_t)nb * nxyz * Nsc * nmom;
 
     accelerator_for(idx, nout, lNsc, {
 #ifdef GRID_SIMT
@@ -538,37 +622,43 @@ public:
         size_t row = (size_t)bd[b].t * lnxyz + x;
         size_t col = ((size_t)x * lNsc + c) * lnmom + p;
 
-        const scalar *VL = vlow + row * lL * lNsc + a;
-        const scalar *ML = midL + b * mLStr + col * lL;
-        const scalar *VH = vhb[bd[b].vIndex] + row * lH * lNsc + a;
-        const scalar *MH = midH + b * mHStr + col * lH;
+        const scalar *vb = lhigh ? vhb[bd[b].vIndex] : vlow;
+        const scalar *V  = vb + (row * lW + li0) * lNsc + a;
+        const scalar *M  = mid + b * mStr + col * ln;
 
         scalar sum = 0.0;
-        for (int i = 0; i < lL; i++) sum += VL[(size_t)i * lNsc] * ML[i];
-        for (int i = 0; i < lH; i++) sum += VH[(size_t)i * lNsc] * MH[i];
-        bd[b].loop[col * lNsc + a] = sum;
+        for (int i = 0; i < ln; i++) sum += V[(size_t)i * lNsc] * M[i];
+        scalar *out = bd[b].loop + col * lNsc + a;
+        if (lacc) *out += sum;
+        else      *out  = sum;
       }
     });
   }
 
-  // Build the loop slice of every batch. Batches are grouped by wIndex
+  // One row block of the loop slice of every batch: written when
+  // accumulate is false, added on otherwise. Batches are grouped by wIndex
   // (one K per GEMM) and run maxBatches at a time; each chunk's batch list
   // is copied to the device once and every pointer table is built from it.
-  // Every cut stack named must hold nmom meson fields cut to its W set's K.
+  // Every cut stack named must hold nmom meson fields cut to the block's
+  // rows and its W set's K.
   //
   // timings[0] accumulates step 1, timings[1] step 2 (tables included).
-  void Compute(int nmom, const std::vector<Batch> &batches,
+  void Compute(int nmom, const RowBlock &rb, const std::vector<Batch> &batches,
+               bool accumulate,
                A2AModeSumStep2 step2 = A2AModeSumStep2::LoopGemm,
                std::array<double, 2> *timings = nullptr)
   {
     GRID_ASSERT(grid != nullptr);
     GRID_ASSERT(nmom > 0 && nmom <= sz.maxNmom);
+    GRID_ASSERT(rb.n > 0 && rb.n <= sz.maxRows && rb.i0 >= 0);
+    GRID_ASSERT(rb.i0 + rb.n <= (rb.high ? sz.nHighV : sz.nLowV));
     for (const auto &b : batches) {
       GRID_ASSERT(b.t >= 0 && b.t < nt);
       GRID_ASSERT(b.vIndex >= 0 && b.vIndex < sz.nVHigh);
       GRID_ASSERT(b.wIndex >= 0 && b.wIndex < sz.nW);
       GRID_ASSERT(b.piIndex >= 0 && b.piIndex < sz.nPi);
       GRID_ASSERT(piK[b.piIndex] == wK[b.wIndex] && piNmom[b.piIndex] == nmom);
+      GRID_ASSERT(piRows[b.piIndex] == rb.n);
       GRID_ASSERT(b.loop != nullptr);
     }
 
@@ -584,17 +674,306 @@ public:
         double dt;
 
         dt = -usecond();
-        Step1(nmom, wK[w], nb);
+        Step1(nmom, wK[w], rb.n, nb);
         dt += usecond();
         if (timings) (*timings)[0] += dt;
 
         dt = -usecond();
-        if (step2 == A2AModeSumStep2::LoopGemm) LoopGemm(nmom, nb);
-        else                                    LoopKernel(nmom, nb);
+        if (step2 == A2AModeSumStep2::LoopGemm) LoopGemm(nmom, rb, nb, accumulate);
+        else                                    LoopKernel(nmom, rb, nb, accumulate);
         dt += usecond();
         if (timings) (*timings)[1] += dt;
       }
     }
+  }
+
+  static GammaColumns ColumnsOf(Gamma::Algebra alg)
+  {
+    SpinMatrixD one = Zero();
+    for (int s = 0; s < Ns; s++) one()(s, s)() = 1.0;
+    SpinMatrixD m = one * Gamma(alg);
+
+    GammaColumns gc;
+    for (int s = 0; s < Ns; s++) {
+      int nz = 0;
+      for (int r = 0; r < Ns; r++) {
+        ComplexD v = m()(r, s)();
+        if (v.real() != 0.0 || v.imag() != 0.0) {
+          gc.row[s]   = r;
+          gc.value[s] = scalar(v);
+          nz++;
+        }
+      }
+      GRID_ASSERT(nz == 1);
+    }
+    return gc;
+  }
+
+  uint64_t SlabWords(void) const
+  {
+    return (uint64_t)nt * nTau * nSep * sz.maxNmom * nPairs * 4;
+  }
+
+  void ZeroClose(void)
+  {
+    uint64_t words = SlabWords();
+    scalar  *slab  = corr_slab.data();
+    accelerator_for(i, words, 1, { slab[i] = scalar(0.0); });
+  }
+
+  // Gamma pairs gammas1[ig] x gammas2[ig], each a list of components summed
+  // with the same mu on both sides (one entry for Identity, four for
+  // GammaMU), and the tsep list. Sizes the closer buffers, zeroes the slab.
+  void AllocateClose(const std::vector<std::vector<Gamma::Algebra>> &gammas1,
+                     const std::vector<std::vector<Gamma::Algebra>> &gammas2,
+                     const std::vector<int> &_tseps)
+  {
+    GRID_ASSERT(grid != nullptr);
+    GRID_ASSERT(Nsc == Ns * Nc);
+    GRID_ASSERT(!gammas1.empty() && gammas1.size() == gammas2.size());
+    GRID_ASSERT(!_tseps.empty());
+    for (int ts : _tseps) GRID_ASSERT(ts >= 0);
+
+    std::vector<GammaColumns> h1, h2;
+    std::vector<int> off(1, 0);
+    for (size_t ig = 0; ig < gammas1.size(); ig++) {
+      GRID_ASSERT(!gammas1[ig].empty() && gammas1[ig].size() == gammas2[ig].size());
+      for (size_t mu = 0; mu < gammas1[ig].size(); mu++) {
+        h1.push_back(ColumnsOf(gammas1[ig][mu]));
+        h2.push_back(ColumnsOf(gammas2[ig][mu]));
+      }
+      off.push_back((int)h1.size());
+    }
+    ng     = (int)h1.size();
+    nPairs = (int)gammas1.size();
+    tseps  = _tseps;
+    nSep   = (int)tseps.size();
+    nTau   = 1 + *std::max_element(tseps.begin(), tseps.end());
+
+    gamma1_buf.resize(ng);
+    gamma2_buf.resize(ng);
+    gOff_buf.resize(nPairs + 1);
+    acceleratorCopyToDevice(&h1[0],  &gamma1_buf[0], ng * sizeof(GammaColumns));
+    acceleratorCopyToDevice(&h2[0],  &gamma2_buf[0], ng * sizeof(GammaColumns));
+    acceleratorCopyToDevice(&off[0], &gOff_buf[0],   (nPairs + 1) * sizeof(int));
+
+    part_buf.resize((size_t)sz.maxBatches * nxyz * sz.maxNmom * ng * 4);
+    corr_slab.resize(SlabWords());
+    ZeroClose();
+  }
+
+  // The four structures of A2AFourQuarkContractionMT on A = L1 G1, B = L2 G2.
+  // 2Tr cdiag: tr(A) tr(B)
+  static accelerator_inline scalar TraceTrace(const GammaLoop &A, const GammaLoop &B)
+  {
+    scalar trA = 0.0, trB = 0.0;
+    for (int s = 0; s < Ns; s++)
+    for (int c = 0; c < Nc; c++) {
+      trA += A(s * Nc + c, s, c);
+      trB += B(s * Nc + c, s, c);
+    }
+    return trA * trB;
+  }
+
+  // 1Tr cdiag: tr(A B) over spin and colour
+  static accelerator_inline scalar TraceProduct(const GammaLoop &A, const GammaLoop &B)
+  {
+    scalar v = 0.0;
+    for (int s1 = 0; s1 < Ns; s1++)
+    for (int c1 = 0; c1 < Nc; c1++)
+    for (int s2 = 0; s2 < Ns; s2++)
+    for (int c2 = 0; c2 < Nc; c2++)
+      v += A(s1 * Nc + c1, s2, c2) * B(s2 * Nc + c2, s1, c1);
+    return v;
+  }
+
+  // 2Tr cmix: tr_c[ tr_s(A) tr_s(B) ]
+  static accelerator_inline scalar SpinTraceMix(const GammaLoop &A, const GammaLoop &B)
+  {
+    scalar cm[Nc][Nc];
+    for (int c1 = 0; c1 < Nc; c1++)
+    for (int c2 = 0; c2 < Nc; c2++) {
+      cm[c1][c2] = 0.0;
+      for (int s = 0; s < Ns; s++) cm[c1][c2] += A(s * Nc + c1, s, c2);
+    }
+    scalar v = 0.0;
+    for (int c1 = 0; c1 < Nc; c1++)
+    for (int c2 = 0; c2 < Nc; c2++) {
+      scalar cb = 0.0;
+      for (int s = 0; s < Ns; s++) cb += B(s * Nc + c2, s, c1);
+      v += cm[c1][c2] * cb;
+    }
+    return v;
+  }
+
+  // 1Tr cmix: tr_s[ tr_c(A) tr_c(B) ]
+  static accelerator_inline scalar ColourTraceMix(const GammaLoop &A, const GammaLoop &B)
+  {
+    scalar sm[Ns][Ns];
+    for (int s1 = 0; s1 < Ns; s1++)
+    for (int s2 = 0; s2 < Ns; s2++) {
+      sm[s1][s2] = 0.0;
+      for (int c = 0; c < Nc; c++) sm[s1][s2] += A(s1 * Nc + c, s2, c);
+    }
+    scalar v = 0.0;
+    for (int s1 = 0; s1 < Ns; s1++)
+    for (int s2 = 0; s2 < Ns; s2++) {
+      scalar sb = 0.0;
+      for (int c = 0; c < Nc; c++) sb += B(s2 * Nc + c, s1, c);
+      v += sm[s1][s2] * sb;
+    }
+    return v;
+  }
+
+  // Per-site terms, one thread per (b, x, p), the Gamma component g on the
+  // SIMT lanes. Loops are read as loop[x][c][p][a]: element (a, c) of
+  // slice p sits at column offset c * nmom * Nsc.
+  void CloseSites(int nmom1, int nmom2, int nb)
+  {
+    const ClosePair    *pd  = &pair_buf[0];
+    const GammaColumns *g1t = &gamma1_buf[0], *g2t = &gamma2_buf[0];
+    scalar *part = part_buf.data();
+    int lnxyz = nxyz, lNsc = Nsc, lng = ng, lnm1 = nmom1, lnm2 = nmom2;
+    size_t nout = (size_t)nb * nxyz * nmom1;
+
+    accelerator_for(idx, nout, lng, {
+#ifdef GRID_SIMT
+      {
+        int g = acceleratorSIMTlane(lng);
+#else
+        for (int g = 0; g < lng; g++) {
+#endif
+        size_t r = idx;
+        int p  = r % lnm1;  r /= lnm1;
+        int x  = r % lnxyz; r /= lnxyz;
+        int b  = (int)r;
+        int p2 = (lnm2 == 1) ? 0 : p;
+
+        GammaLoop A{pd[b].loop1 + ((size_t)x * lNsc * lnm1 + p)  * lNsc,
+                    (size_t)lnm1 * lNsc, g1t[g]};
+        GammaLoop B{pd[b].loop2 + ((size_t)x * lNsc * lnm2 + p2) * lNsc,
+                    (size_t)lnm2 * lNsc, g2t[g]};
+
+        scalar *out = part + (idx * lng + g) * 4;
+        out[0] = TraceTrace(A, B);
+        out[1] = TraceProduct(A, B);
+        out[2] = SpinTraceMix(A, B);
+        out[3] = ColourTraceMix(A, B);
+      }
+    });
+  }
+
+  // Sum the per-site terms over local sites and the components of each
+  // Gamma pair, one thread per (b, p, ig, sort), into the slab.
+  void CloseSum(int nmom1, int nb)
+  {
+    const ClosePair *pd = &pair_buf[0];
+    const int *go = &gOff_buf[0];
+    const scalar *part = part_buf.data();
+    scalar *slab = corr_slab.data();
+    int lnxyz = nxyz, lng = ng, lnm1 = nmom1, lnP = nPairs;
+    int lnTau = nTau, lnSep = nSep, lmaxN = sz.maxNmom;
+    size_t nout = (size_t)nb * nmom1 * nPairs * 4;
+
+    accelerator_for(idx, nout, 1, {
+      size_t r = idx;
+      int so = r % 4;    r /= 4;
+      int ig = r % lnP;  r /= lnP;
+      int p  = r % lnm1; r /= lnm1;
+      int b  = (int)r;
+
+      scalar sum = 0.0;
+      for (int x = 0; x < lnxyz; x++) {
+        const scalar *q = part + (((size_t)b * lnxyz + x) * lnm1 + p) * lng * 4 + so;
+        for (int g = go[ig]; g < go[ig + 1]; g++) sum += q[(size_t)g * 4];
+      }
+      size_t o = ((((size_t)pd[b].t * lnTau + pd[b].tau) * lnSep + pd[b].sep) * lmaxN + p) * lnP + ig;
+      slab[o * 4 + so] += sum;
+    });
+  }
+
+  // Close every pair into the slab, maxBatches pairs at a time. Loop 2
+  // has nmom2 == nmom1 (p paired with p) or nmom2 == 1 (broadcast). A
+  // chunk may not repeat a slab entry (t, tau, sep).
+  //
+  // timings[0] accumulates the per-site kernel, timings[1] the sum.
+  void Close(int nmom1, int nmom2, const std::vector<ClosePair> &pairs,
+             std::array<double, 2> *timings = nullptr)
+  {
+    GRID_ASSERT(ng > 0);
+    GRID_ASSERT(nmom1 > 0 && nmom1 <= sz.maxNmom);
+    GRID_ASSERT(nmom2 == 1 || nmom2 == nmom1);
+    for (const auto &q : pairs) {
+      GRID_ASSERT(q.t >= 0 && q.t < nt);
+      GRID_ASSERT(q.sep >= 0 && q.sep < nSep);
+      GRID_ASSERT(q.tau >= 0 && q.tau <= tseps[q.sep]);
+      GRID_ASSERT(q.loop1 != nullptr && q.loop2 != nullptr);
+    }
+
+    for (size_t s = 0; s < pairs.size(); s += sz.maxBatches) {
+      int nb = (int)std::min(pairs.size() - s, (size_t)sz.maxBatches);
+      for (int i = 0; i < nb; i++)
+        for (int j = 0; j < i; j++) {
+          const auto &a = pairs[s + i], &b = pairs[s + j];
+          GRID_ASSERT(a.t != b.t || a.tau != b.tau || a.sep != b.sep);
+        }
+      FitTable(pair_buf, nb);
+      acceleratorCopyToDevice(&pairs[s], &pair_buf[0], nb * sizeof(ClosePair));
+      double dt;
+
+      dt = -usecond();
+      CloseSites(nmom1, nmom2, nb);
+      dt += usecond();
+      if (timings) (*timings)[0] += dt;
+
+      dt = -usecond();
+      CloseSum(nmom1, nb);
+      dt += usecond();
+      if (timings) (*timings)[1] += dt;
+    }
+  }
+
+  // Complete the slab across ranks, as A2ASpatialSum::SumRing: a ring
+  // reduce over the spatial ranks sharing this t coordinate (partial site
+  // sums of the same entries), then a ring gather along t (pure movement).
+  // result is [nt_global][nTau][nSep][maxNmom][nPairs][4] on every rank,
+  // operator time T = ct * nt + t.
+  //
+  // timings[0] spatial reduce, [1] temporal gather, [2] device->host.
+  void CloseRing(std::vector<ComplexD> &result, std::array<double, 3> *timings = nullptr)
+  {
+    static_assert(std::is_same<scalar, ComplexD>::value,
+                  "A2AModeSum::CloseRing requires a ComplexD scalar");
+    GRID_ASSERT(ng > 0);
+
+    int nd = grid->Nd();
+    int ct = grid->ThisProcessorCoor()[nd - 1];
+    int Pt = grid->ProcessorGrid()[nd - 1];
+    GRID_ASSERT(grid->LocalStarts()[nd - 1] == ct * nt);
+
+    uint64_t slabWords = SlabWords();
+    uint64_t outWords  = (uint64_t)Pt * slabWords;
+    if (tile_buf.size() < outWords) tile_buf.resize(outWords);
+    scalar *tile_p = tile_buf.data();
+    scalar *slab_p = tile_p + (uint64_t)ct * slabWords;
+    acceleratorCopyDeviceToDevice(corr_slab.data(), slab_p, slabWords * sizeof(scalar));
+    double dt;
+
+    dt = -usecond();
+    CartesianRingAllReduce(grid, slab_p, slabWords, nd - 1);
+    dt += usecond();
+    if (timings) (*timings)[0] += dt;
+
+    dt = -usecond();
+    CartesianRingAllGather(grid, tile_p, slabWords, nd - 1);
+    dt += usecond();
+    if (timings) (*timings)[1] += dt;
+
+    dt = -usecond();
+    result.resize(outWords);
+    acceleratorCopyFromDevice(tile_p, result.data(), outWords * sizeof(scalar));
+    dt += usecond();
+    if (timings) (*timings)[2] += dt;
   }
 };
 
