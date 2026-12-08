@@ -50,6 +50,15 @@ See the full license in the file "LICENSE" in the top level distribution directo
   printed against brute too; route A is known to disagree with route B
   (2026-12), and brute decides which one is right.
 
+  Route A step 1 is isolated against Masaaki's old A2APixW, which has no
+  dense-W logic and so runs on W_exp: W expanded to nLowW + (h*nt + t)*nsc
+  + a, high mode (h, t, a) being the dense W(h, a) on timeslice t only.
+  Old PixW returns sum_j conj(W_j) M(i, j), the New one its conjugate.
+  Printed per W set (diagnostic, not asserted):
+    old vs brute         the old module against the defining sum
+    old vs New non-dense New PixW on W_exp, ifDenseRight = false
+    old vs New dense     New PixW on dense W, ifDenseRight = true (refA)
+
   The module bodies are copied verbatim (execute() plus the dimension
   logic of setup()); only the Hadrons plumbing is replaced: par() is a
   struct with the same fields, env objects are arguments or locals,
@@ -95,6 +104,7 @@ typedef typename FImpl::SiteSpinor           vobj;
 typedef typename vobj::scalar_object         sobj;
 typedef typename vobj::vector_type           vector_type;
 typedef iSpinColourMatrix<vector_type>       SpinColourMatrix_v;
+typedef iSpinColourVector<vector_type>       SpinColourVector_v;
 
 template <typename T>
 using A2AMatrix   = Eigen::Matrix<T, -1, -1, Eigen::RowMajor>;
@@ -110,6 +120,93 @@ static int OptInt(char **begin, char **end, const std::string &opt, int fallback
   if (GridCmdOptionExists(begin, end, opt))
     return std::stoi(GridCmdOptionPayload(begin, end, opt));
   return fallback;
+}
+
+// ================================================================
+// Masaaki's old A2APixW
+//
+// The DiskVector is replaced by the single field at th: the module only
+// ever reads meson_f[tmes] with tmes = t_mes_base, asserted here. The
+// right views are opened before the thread loop instead of inside it.
+// ================================================================
+struct OldPixWPar
+{
+  int t_mes_base;
+  int delt_max;
+  int delt_min;
+};
+
+static void OldPixW(std::vector<SpinColourVector_v> &vec,
+                    const std::vector<FermionField> &rightW,
+                    const Matrix &mesonTh,
+                    const OldPixWPar &par)
+{
+  GridBase *grid = rightW[0].Grid();
+  int nt         = grid->_gdimensions[Tp];
+  int stepsize = par.delt_max - par.delt_min + 1;
+  int v_os  = ( par.t_mes_base + par.delt_min ); //% grid->_ldimensions[orthogdim]; not necessary
+
+  int orthogdim = 3;
+
+  assert( grid->_ldimensions[orthogdim] >= stepsize );
+
+  std::vector<Matrix> meson;
+
+  int tmin_rep = ( v_os  + nt ) % grid->_ldimensions[orthogdim];
+  int tmax_rep = tmin_rep + stepsize - 1;
+  for( int tl = tmin_rep ; tl <= tmax_rep ; ++tl ) {
+    int t = tl % grid->_ldimensions[orthogdim] + grid->_lstart[orthogdim];
+    int tmes;
+    int t_tmes;
+    for ( int t0 = 0 ; t0 < nt ; t0 += grid->_ldimensions[orthogdim] ) {
+      tmes = ( t0 + par.t_mes_base ) % nt;
+      t_tmes = t - tmes;
+      if ( t_tmes >= par.delt_min && t_tmes <= par.delt_max ) break;
+    }
+    GRID_ASSERT(tmes == par.t_mes_base);
+    meson.push_back(mesonTh);
+  }
+
+  int N_i = meson[0].rows();
+  int N_j = meson[0].cols();
+  assert ( N_j == rightW.size() );
+
+  int rd= grid->_rdimensions[orthogdim];//2
+  int e1= grid->_slice_nblock[orthogdim];//1
+  int e2= grid->_slice_block [orthogdim];//64 must be 4^3
+  int stride=grid->_slice_stride[orthogdim];//128
+  int MFrvol = grid->_rdimensions[0]
+    *          grid->_rdimensions[1]
+    *          grid->_rdimensions[2]
+    *          grid->_rdimensions[3]
+    /          grid->_rdimensions[orthogdim]
+    *          stepsize * N_i;
+  vec.assign(MFrvol,Zero());
+  int volReal = e1 * e2 * stepsize * N_i;
+  assert( volReal == MFrvol );
+  (void)rd;
+  std::vector<LatticeView<vobj>> rhsView;
+  for (auto &fld : rightW) rhsView.push_back(fld.View(CpuRead));
+  thread_for(i,N_i,{
+    for(int it=0;it<stepsize;it++){
+      int r = ( tmin_rep + it ) % grid->_ldimensions[orthogdim];
+      int so=r*grid->_ostride[orthogdim];
+      for(int j=0;j<N_j;++j){
+	auto &rhs_w = rhsView[j];
+	for(int n=0;n<e1;n++){
+	for(int b=0;b<e2;b++){
+	  int ss = so+n*stride+b;
+	  int sv = b+e2*(n+e1*(it+stepsize*i));
+	  auto right = conjugate(rhs_w[ss]);
+	  for(int s1=0;s1<Ns;s1++)
+	  for(int c1=0;c1<Nc;c1++){
+	    vec[sv]()(s1)(c1) += right()(s1)(c1) * meson[it](i,j);
+	  }
+	}}
+      }
+    }
+  });
+  for (auto &vw : rhsView) vw.ViewClose();
 }
 
 // ================================================================
@@ -777,6 +874,7 @@ static void NewVxW(std::vector<SpinColourMatrix_v> &mat,
 struct WSet
 {
   const std::vector<FermionField> *W;
+  const std::vector<FermionField> *Wexp;
   int         nLowW;
   int         cols;
   std::string name;
@@ -800,6 +898,9 @@ struct Diff
   double pRef  = 0.0;
   double pDiff = 0.0;
   double pNoConj = 0.0;
+  double oBrute  = 0.0;
+  double oNewN   = 0.0;
+  double oNewD   = 0.0;
 };
 
 int main(int argc, char *argv[])
@@ -865,7 +966,23 @@ int main(int argc, char *argv[])
   for (auto &f : Wl) random(pRNG, f);
   for (auto &f : Ws) random(pRNG, f);
 
-  WSet sets[2] = {{&Wl, nLow, colsL, "pi"}, {&Ws, nLowS, colsS, "K"}};
+  LatticeInteger tcoor(&grid);
+  LatticeCoordinate(tcoor, Tp);
+  FermionField zeroField(&grid);
+  zeroField = Zero();
+  auto expand = [&](const std::vector<FermionField> &W, int nLowW, int cols) {
+    std::vector<FermionField> out(cols, &grid);
+    for (int k = 0; k < nLowW; k++) out[k] = W[k];
+    for (int h = 0; h < nHit; h++)
+    for (int t = 0; t < nt; t++)
+    for (int sc = 0; sc < nsc; sc++)
+      out[nLowW + (h * nt + t) * nsc + sc] = where(tcoor == Integer(t),W[nLowW + h * nsc + sc], zeroField);
+    return out;
+  };
+  std::vector<FermionField> WlExp = expand(Wl, nLow,  colsL);
+  std::vector<FermionField> WsExp = expand(Ws, nLowS, colsS);
+
+  WSet sets[2] = {{&Wl, &WlExp, nLow, colsL, "pi"}, {&Ws, &WsExp, nLowS, colsS, "K"}};
 
   // Same seed on every rank: the meson fields are replicated.
   std::mt19937 gen(42);
@@ -1036,6 +1153,13 @@ int main(int argc, char *argv[])
     std::vector<LatticeView<vobj>> oView;
     for (auto &fld : outA) oView.push_back(fld.View(CpuRead));
 
+    std::vector<SpinColourVector_v> outOld;
+    OldPixW(outOld, *ws.Wexp, M, {thList[a], dmax, dmin});
+    std::vector<FermionField> outN;
+    NewPixW(outN, *ws.Wexp, M, {thList[a], dmax, dmin, false, false, ws.nLowW, nI, siteBlock, modeBlock});
+    std::vector<LatticeView<vobj>> nView;
+    for (auto &fld : outN) nView.push_back(fld.View(CpuRead));
+
     t0 = usecond();
     {
       std::vector<FermionField> out;
@@ -1097,6 +1221,7 @@ int main(int argc, char *argv[])
         for (int i = 0; i < nI; i++) peekLocalSite(vx[i], vView[rowsV[i]], lc);
         for (int k = 0; k < K; k++)  peekLocalSite(wx[k], wView[f][k], lc);
 
+        int pl = plOf[x], p = pl / nSimd, lane = pl % nSimd;
         ComplexD L[Ns][Nc][Ns][Nc] = {};
         for (int i = 0; i < nI; i++) {
           ComplexD tmp[Ns][Nc] = {};
@@ -1106,13 +1231,19 @@ int main(int argc, char *argv[])
             for (int c2 = 0; c2 < Nc; c2++)
               tmp[s2][c2] += m * conjugate(wx[k]()(s2)(c2));
           }
-          sobj po;
+          sobj po, pn;
           peekLocalSite(po, oView[i], lc);
+          peekLocalSite(pn, nView[i], lc);
+          auto pOld = extractLane(lane, outOld[p + nSpace * (u + (size_t)nTime * i)]);
           for (int s2 = 0; s2 < Ns; s2++)
           for (int c2 = 0; c2 < Nc; c2++) {
+            ComplexD old = pOld()(s2)(c2);
             diff[f].pRef  += norm2(tmp[s2][c2]);
             diff[f].pDiff += norm2(conjugate(ComplexD(po()(s2)(c2))) - tmp[s2][c2]);
             diff[f].pNoConj += norm2(ComplexD(po()(s2)(c2)) - tmp[s2][c2]);
+            diff[f].oBrute += norm2(old - tmp[s2][c2]);
+            diff[f].oNewN  += norm2(old - conjugate(ComplexD(pn()(s2)(c2))));
+            diff[f].oNewD  += norm2(old - conjugate(ComplexD(po()(s2)(c2))));
           }
           for (int s1 = 0; s1 < Ns; s1++)
           for (int c1 = 0; c1 < Nc; c1++)
@@ -1121,7 +1252,6 @@ int main(int argc, char *argv[])
             L[s1][c1][s2][c2] += vx[i]()(s1)(c1) * tmp[s2][c2];
         }
 
-        int pl = plOf[x], p = pl / nSimd, lane = pl % nSimd;
         auto sA = extractLane(lane, matA[u * nSpace + p]);
         auto sB = extractLane(lane, matB[u * nSpace + p]);
         for (int s1 = 0; s1 < Ns; s1++)
@@ -1141,6 +1271,7 @@ int main(int argc, char *argv[])
       }
     }
     for (auto &vw : oView) vw.ViewClose();
+    for (auto &vw : nView) vw.ViewClose();
   }
 
   for (auto &vw : vView) vw.ViewClose();
@@ -1155,7 +1286,8 @@ int main(int argc, char *argv[])
     for (double *v : {&diff[f].ref, &diff[f].normB, &diff[f].refB, &diff[f].gemm,
                       &diff[f].kern, &diff[f].gemmB, &diff[f].kernG,
                       &diff[f].cRef, &diff[f].cA, &diff[f].cB, &diff[f].cG, &diff[f].cK,
-                      &diff[f].pRef, &diff[f].pDiff, &diff[f].pNoConj})
+                      &diff[f].pRef, &diff[f].pDiff, &diff[f].pNoConj,
+                      &diff[f].oBrute, &diff[f].oNewN, &diff[f].oNewD})
       grid.GlobalSum(*v);
     grid.GlobalSumVector(diff[f].uRef.data(), nTime);
     grid.GlobalSumVector(diff[f].uB.data(), nTime);
@@ -1183,6 +1315,10 @@ int main(int argc, char *argv[])
     std::cout << GridLogMessage << "[" << sets[f].name << "] route A step 1: PixW vs brute "
               << "conj(sum_k M W^*) " << std::sqrt(diff[f].pDiff / diff[f].pRef)
               << "  without conj " << std::sqrt(diff[f].pNoConj / diff[f].pRef) << std::endl;
+    std::cout << GridLogMessage << "[" << sets[f].name << "] old PixW vs brute "
+              << std::sqrt(diff[f].oBrute / diff[f].pRef)
+              << "  vs New non-dense " << std::sqrt(diff[f].oNewN / diff[f].pRef)
+              << "  vs New dense " << std::sqrt(diff[f].oNewD / diff[f].pRef) << std::endl;
     pass = pass && diff[f].cRef > 0.0 && cG < 1e-10 && cK < 1e-10;
   }
   GRID_ASSERT(pass);
