@@ -401,21 +401,25 @@ static void NewPixW(std::vector<FermionField> &vec,
                 for (std::size_t i0 = 0; i0 < vec.size(); i0 += modeBlock_)
                 {
                     const std::size_t ni = std::min(modeBlock_, vec.size() - i0);
+                    // Conjugate with Grid's conjugate(): Eigen's adjoint() is a
+                    // plain transpose for thrust::complex (CUDA/HIP builds).
                     if (par.ifDenseRight)
                     {
                         Eigen::Map<Matrix> coeff(mesData + tid*mesStride_, modeBlock_, nActive_);
                         for (std::size_t i = 0; i < ni; ++i)
                         for (std::size_t r = 0; r < nActive_; ++r)
                         {
-                            coeff(i, r) = meson(i0 + i, mesIndex[r]);
+                            coeff(i, r) = conjugate(meson(i0 + i, mesIndex[r]));
                         }
                         y.topLeftCorner(nq, ni).noalias() =
-                            x.topRows(nq)*coeff.topRows(ni).adjoint();
+                            x.topRows(nq)*coeff.topRows(ni).transpose();
                     }
                     else
                     {
                         y.topLeftCorner(nq, ni).noalias() =
-                            x.topRows(nq)*meson.block(i0, 0, ni, nActive_).adjoint();
+                            x.topRows(nq)*meson.block(i0, 0, ni, nActive_)
+                                .unaryExpr([](const ComplexD &z) { return conjugate(z); })
+                                .transpose();
                     }
 
                     // One complete SIMD object is assigned at a time.
