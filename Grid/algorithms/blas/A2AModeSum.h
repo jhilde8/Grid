@@ -127,6 +127,9 @@ NAMESPACE_BEGIN(Grid);
   Usage: AllocateClose once (Gamma pairs, tseps; zeroes the slab), Close
   per chunk of loop pairs, CloseRing at the end. ZeroClose clears the slab
   for another trajectory.
+
+  This header also holds A2AMatrixProduct (below), the products of
+  meson-field slices that feed two-pion loops.
 */
 
 enum class A2AModeSumStep2 { LoopGemm, LoopKernel };
@@ -974,6 +977,117 @@ public:
     acceleratorCopyFromDevice(tile_p, result.data(), outWords * sizeof(scalar));
     dt += usecond();
     if (timings) (*timings)[2] += dt;
+  }
+};
+
+/*
+  A2AMatrixProduct
+
+  Products of all-to-all meson-field slices sharing one right factor:
+
+    C_s = A_s R,   s = 0 .. nS-1
+
+  R is one slice (nW x nV): rows the dense W modes (nLow + nHit*Nsc), cols
+  the expanded V modes. Each A_s (nW x nW) is another slice already cut to
+  the columns that meet R's dense W -- its low modes and the high block at
+  R's time -- so the summed index is R's row index. The nS products of one
+  R are one GEMM with the A_s stacked into an nS*nW x nW operand.
+
+  Memory layout (all C row-major):
+    A_buf   [nS][nW][nW]    PackLeft(s, host)
+    R_buf   [nW][nV]        PackRight(host)
+    C_buf   [nS][nW][nV]    Unpack(s, host)
+
+  BLAS is column-major, which reads each row-major buffer as its transpose,
+  so Multiply computes C^T = R^T A^T with R as the first operand:
+  m = nV, n = nS*nW, k = nW, and every leading dimension is the natural one
+  -- no repacking.
+
+  Nothing is reduced or communicated: each product is complete on the rank
+  that holds R.
+
+  Usage: Allocate once. Per right factor: PackRight, PackLeft for each s,
+  Multiply, then Unpack for each s. Deallocate undoes Allocate.
+*/
+
+template<class scalar>
+class A2AMatrixProduct
+{
+public:
+  int nW, nV, nS;
+
+  // GEMM operands and output, and the one-entry pointer tables gemmBatched
+  // reads them through. The buffers never move after Allocate, so the
+  // tables are written once.
+  deviceVector<scalar>   A_buf;
+  deviceVector<scalar>   R_buf;
+  deviceVector<scalar>   C_buf;
+  deviceVector<scalar *> A_ptrs;
+  deviceVector<scalar *> R_ptrs;
+  deviceVector<scalar *> C_ptrs;
+
+  A2AMatrixProduct() : nW(0), nV(0), nS(0) {}
+
+  // Return every buffer to the allocator, leaving the object as constructed.
+  void Deallocate(void)
+  {
+    nW = 0; nV = 0; nS = 0;
+    for (auto *v : {&A_buf, &R_buf, &C_buf}) { v->resize(0); v->shrink_to_fit(); }
+    for (auto *v : {&A_ptrs, &R_ptrs, &C_ptrs}) { v->resize(0); v->shrink_to_fit(); }
+  }
+
+  // Size the buffers for nS products of nW x nV slices and aim the tables.
+  void Allocate(int _nW, int _nV, int _nS)
+  {
+    GRID_ASSERT(_nW > 0 && _nV > 0 && _nS > 0);
+    nW = _nW; nV = _nV; nS = _nS;
+    A_buf.resize((size_t)nS * nW * nW);
+    R_buf.resize((size_t)nW * nV);
+    C_buf.resize((size_t)nS * nW * nV);
+    A_ptrs.resize(1);
+    R_ptrs.resize(1);
+    C_ptrs.resize(1);
+
+    scalar *a = A_buf.data(), *r = R_buf.data(), *c = C_buf.data();
+    acceleratorPut(A_ptrs[0], a);
+    acceleratorPut(R_ptrs[0], r);
+    acceleratorPut(C_ptrs[0], c);
+  }
+
+  // R from a contiguous row-major nW x nV host matrix.
+  void PackRight(const scalar *host)
+  {
+    acceleratorCopyToDevice(host, R_buf.data(), (size_t)nW * nV * sizeof(scalar));
+  }
+
+  // A_s from a contiguous row-major nW x nW host matrix.
+  void PackLeft(int s, const scalar *host)
+  {
+    GRID_ASSERT(s >= 0 && s < nS);
+    acceleratorCopyToDevice(host, A_buf.data() + (size_t)s * nW * nW,
+                            (size_t)nW * nW * sizeof(scalar));
+  }
+
+  void Multiply(void)
+  {
+    GridBLAS BLAS;
+    BLAS.gemmBatched(GridBLAS_OP_N, GridBLAS_OP_N, nV, nS * nW, nW,
+                     scalar(1.0), R_ptrs, A_ptrs, scalar(0.0), C_ptrs);
+    BLAS.synchronise();
+  }
+
+  // C_s into a contiguous row-major nW x nV host matrix.
+  void Unpack(int s, scalar *host)
+  {
+    GRID_ASSERT(s >= 0 && s < nS);
+    acceleratorCopyFromDevice(C_buf.data() + (size_t)s * nW * nV, host,
+                              (size_t)nW * nV * sizeof(scalar));
+  }
+
+  // Flops of one Multiply, a complex multiply-add counted as 8.
+  double Flops(void) const
+  {
+    return 8.0 * nS * nW * (double)nW * nV;
   }
 };
 
