@@ -114,14 +114,18 @@ NAMESPACE_BEGIN(Grid);
   through a column table and never formed. Loop 2 carries either the same
   nmom as loop 1 (paired p with p) or nmom = 1 (broadcast to every p).
 
-  A pair names its operator time t (local), tau = t_op - t_K and a tsep
-  index; the result accumulates in a device slab kept for the whole job,
+  A pair names its operator time t (local), tau = t_op - t_K, a tsep
+  index and p0, the slab momentum of its first loop-1 momentum; the
+  result accumulates in a device slab kept for the whole job,
 
-    corr_slab     [nt][nTau][nSep][maxNmom][nPairs][4]
+    corr_slab     [nt][nTau][nSep][nMomC][nPairs][4]
 
-  with nTau = max tsep + 1. CloseRing then reduces it over the spatial
-  ranks and gathers it along t, as A2ASpatialSum::SumRing does, giving
-  [nt_global][nTau][nSep][maxNmom][nPairs][4] on every rank. t_K is
+  with nTau = max tsep + 1 and nMomC the slab momenta (maxNmom unless
+  AllocateClose is given more). p0 lets loop-1 fields built from separate
+  stacks, such as two-pion products whose rows sit at different times,
+  fill one slab. CloseRing then reduces it over the spatial ranks and
+  gathers it along t, as A2ASpatialSum::SumRing does, giving
+  [nt_global][nTau][nSep][nMomC][nPairs][4] on every rank. t_K is
   t_op - tau, taken mod nt_global by the caller.
 
   Usage: AllocateClose once (Gamma pairs, tseps; zeroes the slab), Close
@@ -214,12 +218,14 @@ public:
   deviceVector<int>  xyz_map;
 
   // One closer input: two loop slices (layout as Batch::loop) at local
-  // operator time t, written to slab entry (t, tau, sep).
+  // operator time t, written to slab entry (t, tau, sep), loop-1 momentum
+  // p at slab momentum p0 + p.
   struct ClosePair
   {
     int           t;
     int           tau;
     int           sep;
+    int           p0;
     const scalar *loop1;
     const scalar *loop2;
   };
@@ -247,7 +253,7 @@ public:
 
   // ng Gamma components over nPairs pairs; pair ig owns components
   // gOff[ig] .. gOff[ig+1]-1.
-  int ng, nPairs, nTau, nSep;
+  int ng, nPairs, nTau, nSep, nMomC;
   std::vector<int>           tseps;
   deviceVector<GammaColumns> gamma1_buf, gamma2_buf;
   deviceVector<int>          gOff_buf;
@@ -258,7 +264,7 @@ public:
   deviceVector<scalar> part_buf, corr_slab, tile_buf;
 
   A2AModeSum() : grid(nullptr), nt(0), nxyz(0), Nsc(0), sz{}, map_grid(nullptr),
-                 ng(0), nPairs(0), nTau(0), nSep(0) {}
+                 ng(0), nPairs(0), nTau(0), nSep(0), nMomC(0) {}
 
   void Deallocate(void)
   {
@@ -281,7 +287,7 @@ public:
     }
     batch_buf.resize(0); batch_buf.shrink_to_fit();
 
-    ng = 0; nPairs = 0; nTau = 0; nSep = 0;
+    ng = 0; nPairs = 0; nTau = 0; nSep = 0; nMomC = 0;
     tseps.clear();
     for (auto *v : {&gamma1_buf, &gamma2_buf}) {
       v->resize(0); v->shrink_to_fit();
@@ -427,7 +433,7 @@ public:
     mfNmom[mfIndex] = nmom;
     size_t words = (size_t)nRows * nCols;
     for (int p = 0; p < nmom; p++)
-      acceleratorCopyToDevice(mats[p], MF_bufs[mfIndex].data() + p * words, words * sizeof(scalar));
+      acceleratorCopyToDevice((void *)mats[p], MF_bufs[mfIndex].data() + p * words, words * sizeof(scalar));
   }
 
   // The row blocks of at most iBlock rows: the V low modes, then the V
@@ -462,8 +468,8 @@ public:
 
     FitTable(cutRows_buf, n);
     FitTable(cutCols_buf, K);
-    acceleratorCopyToDevice(&rows[0], &cutRows_buf[0], n * sizeof(int));
-    acceleratorCopyToDevice(&cols[0], &cutCols_buf[0], K * sizeof(int));
+    acceleratorCopyToDevice((void *)&rows[0], &cutRows_buf[0], n * sizeof(int));
+    acceleratorCopyToDevice((void *)&cols[0], &cutCols_buf[0], K * sizeof(int));
 
     const scalar *mf = MF_bufs[mfIndex].data();
     scalar *pi = Pi_bufs[piIndex].data();
@@ -714,7 +720,7 @@ public:
 
   uint64_t SlabWords(void) const
   {
-    return (uint64_t)nt * nTau * nSep * sz.maxNmom * nPairs * 4;
+    return (uint64_t)nt * nTau * nSep * nMomC * nPairs * 4;
   }
 
   void ZeroClose(void)
@@ -726,12 +732,14 @@ public:
 
   // Gamma pairs gammas1[ig] x gammas2[ig], each a list of components summed
   // with the same mu on both sides (one entry for Identity, four for
-  // GammaMU), and the tsep list. Sizes the closer buffers, zeroes the slab.
+  // GammaMU), the tsep list and the slab momenta (0 for maxNmom). Sizes the
+  // closer buffers, zeroes the slab.
   void AllocateClose(const std::vector<std::vector<Gamma::Algebra>> &gammas1,
                      const std::vector<std::vector<Gamma::Algebra>> &gammas2,
-                     const std::vector<int> &_tseps)
+                     const std::vector<int> &_tseps, int _nMomC = 0)
   {
     GRID_ASSERT(grid != nullptr);
+    GRID_ASSERT(_nMomC >= 0);
     GRID_ASSERT(Nsc == Ns * Nc);
     GRID_ASSERT(!gammas1.empty() && gammas1.size() == gammas2.size());
     GRID_ASSERT(!_tseps.empty());
@@ -752,6 +760,7 @@ public:
     tseps  = _tseps;
     nSep   = (int)tseps.size();
     nTau   = 1 + *std::max_element(tseps.begin(), tseps.end());
+    nMomC  = (_nMomC > 0) ? _nMomC : sz.maxNmom;
 
     gamma1_buf.resize(ng);
     gamma2_buf.resize(ng);
@@ -875,7 +884,7 @@ public:
     const scalar *part = part_buf.data();
     scalar *slab = corr_slab.data();
     int lnxyz = nxyz, lng = ng, lnm1 = nmom1, lnP = nPairs;
-    int lnTau = nTau, lnSep = nSep, lmaxN = sz.maxNmom;
+    int lnTau = nTau, lnSep = nSep, lnC = nMomC;
     size_t nout = (size_t)nb * nmom1 * nPairs * 4;
 
     accelerator_for(idx, nout, 1, {
@@ -890,14 +899,15 @@ public:
         const scalar *q = part + (((size_t)b * lnxyz + x) * lnm1 + p) * lng * 4 + so;
         for (int g = go[ig]; g < go[ig + 1]; g++) sum += q[(size_t)g * 4];
       }
-      size_t o = ((((size_t)pd[b].t * lnTau + pd[b].tau) * lnSep + pd[b].sep) * lmaxN + p) * lnP + ig;
+      size_t o = ((((size_t)pd[b].t * lnTau + pd[b].tau) * lnSep + pd[b].sep) * lnC
+                  + pd[b].p0 + p) * lnP + ig;
       slab[o * 4 + so] += sum;
     });
   }
 
   // Close every pair into the slab, maxBatches pairs at a time. Loop 2
   // has nmom2 == nmom1 (p paired with p) or nmom2 == 1 (broadcast). A
-  // chunk may not repeat a slab entry (t, tau, sep).
+  // chunk may not repeat a slab entry (t, tau, sep, p0 + p).
   //
   // timings[0] accumulates the per-site kernel, timings[1] the sum.
   void Close(int nmom1, int nmom2, const std::vector<ClosePair> &pairs,
@@ -910,6 +920,7 @@ public:
       GRID_ASSERT(q.t >= 0 && q.t < nt);
       GRID_ASSERT(q.sep >= 0 && q.sep < nSep);
       GRID_ASSERT(q.tau >= 0 && q.tau <= tseps[q.sep]);
+      GRID_ASSERT(q.p0 >= 0 && q.p0 + nmom1 <= nMomC);
       GRID_ASSERT(q.loop1 != nullptr && q.loop2 != nullptr);
     }
 
@@ -918,10 +929,11 @@ public:
       for (int i = 0; i < nb; i++)
         for (int j = 0; j < i; j++) {
           const auto &a = pairs[s + i], &b = pairs[s + j];
-          GRID_ASSERT(a.t != b.t || a.tau != b.tau || a.sep != b.sep);
+          GRID_ASSERT(a.t != b.t || a.tau != b.tau || a.sep != b.sep
+                      || std::abs(a.p0 - b.p0) >= nmom1);
         }
       FitTable(pair_buf, nb);
-      acceleratorCopyToDevice(&pairs[s], &pair_buf[0], nb * sizeof(ClosePair));
+      acceleratorCopyToDevice((void *)&pairs[s], &pair_buf[0], nb * sizeof(ClosePair));
       double dt;
 
       dt = -usecond();
@@ -939,7 +951,7 @@ public:
   // Complete the slab across ranks, as A2ASpatialSum::SumRing: a ring
   // reduce over the spatial ranks sharing this t coordinate (partial site
   // sums of the same entries), then a ring gather along t (pure movement).
-  // result is [nt_global][nTau][nSep][maxNmom][nPairs][4] on every rank,
+  // result is [nt_global][nTau][nSep][nMomC][nPairs][4] on every rank,
   // operator time T = ct * nt + t.
   //
   // timings[0] spatial reduce, [1] temporal gather, [2] device->host.
@@ -1057,14 +1069,14 @@ public:
   // R from a contiguous row-major nW x nV host matrix.
   void PackRight(const scalar *host)
   {
-    acceleratorCopyToDevice(host, R_buf.data(), (size_t)nW * nV * sizeof(scalar));
+    acceleratorCopyToDevice((void *)host, R_buf.data(), (size_t)nW * nV * sizeof(scalar));
   }
 
   // A_s from a contiguous row-major nW x nW host matrix.
   void PackLeft(int s, const scalar *host)
   {
     GRID_ASSERT(s >= 0 && s < nS);
-    acceleratorCopyToDevice(host, A_buf.data() + (size_t)s * nW * nW,
+    acceleratorCopyToDevice((void *)host, A_buf.data() + (size_t)s * nW * nW,
                             (size_t)nW * nW * sizeof(scalar));
   }
 
