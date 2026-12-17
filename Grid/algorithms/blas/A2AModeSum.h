@@ -419,21 +419,30 @@ public:
     PackVectors<false, true>(vecs, fields, W_bufs[wIndex].data(), K);
   }
 
-  // A whole meson-field stack, one contiguous row-major nRows x nCols host
-  // matrix per p, copied verbatim. Loaded once per hadron time and cut for
-  // every operator time by CutMesonField.
-  void LoadMesonField(int mfIndex, const std::vector<const scalar *> &mats, int nRows, int nCols)
+  // The device memory of stack mfIndex, now holding nmom row-major nRows x
+  // nCols matrices ([p][rows][cols]), for a caller that fills it on the
+  // device, e.g. as the output of A2AMatrixProduct::Multiply.
+  scalar *MesonFieldWindow(int mfIndex, int nmom, int nRows, int nCols)
   {
     GRID_ASSERT(mfIndex >= 0 && mfIndex < sz.nMF);
-    int nmom = (int)mats.size();
     GRID_ASSERT(nmom > 0 && nmom <= sz.maxNmom);
     GRID_ASSERT(nRows > 0 && nRows <= sz.maxMFRows && nCols > 0 && nCols <= sz.maxMFCols);
     mfRows[mfIndex] = nRows;
     mfCols[mfIndex] = nCols;
     mfNmom[mfIndex] = nmom;
-    size_t words = (size_t)nRows * nCols;
+    return MF_bufs[mfIndex].data();
+  }
+
+  // A whole meson-field stack, one contiguous row-major nRows x nCols host
+  // matrix per p, copied verbatim. Loaded once per hadron time and cut for
+  // every operator time by CutMesonField.
+  void LoadMesonField(int mfIndex, const std::vector<const scalar *> &mats, int nRows, int nCols)
+  {
+    int     nmom  = (int)mats.size();
+    scalar *mf    = MesonFieldWindow(mfIndex, nmom, nRows, nCols);
+    size_t  words = (size_t)nRows * nCols;
     for (int p = 0; p < nmom; p++)
-      acceleratorCopyToDevice((void *)mats[p], MF_bufs[mfIndex].data() + p * words, words * sizeof(scalar));
+      acceleratorCopyToDevice((void *)mats[p], mf + p * words, words * sizeof(scalar));
   }
 
   // The row blocks of at most iBlock rows: the V low modes, then the V
@@ -1010,6 +1019,13 @@ public:
     R_buf   [nW][nV]        PackRight(host)
     C_buf   [nS][nW][nV]    Unpack(s, host)
 
+  Multiply(C) writes the products to the caller's device memory C instead,
+  in C_buf's layout, as BlockCyclicSumma writes into
+  BlockCyclicMatrix::LocalWindow: a product consumed on the device, such as
+  a stack of A2AModeSum::MesonFieldWindow, never visits the host. C_buf is
+  allocated by the first Multiply(), so a caller that only uses Multiply(C)
+  never holds it.
+
   BLAS is column-major, which reads each row-major buffer as its transpose,
   so Multiply computes C^T = R^T A^T with R as the first operand:
   m = nV, n = nS*nW, k = nW, and every leading dimension is the natural one
@@ -1019,7 +1035,8 @@ public:
   that holds R.
 
   Usage: Allocate once. Per right factor: PackRight, PackLeft for each s,
-  Multiply, then Unpack for each s. Deallocate undoes Allocate.
+  then Multiply and Unpack for each s, or Multiply(C). Deallocate undoes
+  Allocate.
 */
 
 template<class scalar>
@@ -1029,8 +1046,8 @@ public:
   int nW, nV, nS;
 
   // GEMM operands and output, and the one-entry pointer tables gemmBatched
-  // reads them through. The buffers never move after Allocate, so the
-  // tables are written once.
+  // reads them through. A and R never move after Allocate, so their tables
+  // are written once; the C table is aimed by each Multiply.
   deviceVector<scalar>   A_buf;
   deviceVector<scalar>   R_buf;
   deviceVector<scalar>   C_buf;
@@ -1055,15 +1072,13 @@ public:
     nW = _nW; nV = _nV; nS = _nS;
     A_buf.resize((size_t)nS * nW * nW);
     R_buf.resize((size_t)nW * nV);
-    C_buf.resize((size_t)nS * nW * nV);
     A_ptrs.resize(1);
     R_ptrs.resize(1);
     C_ptrs.resize(1);
 
-    scalar *a = A_buf.data(), *r = R_buf.data(), *c = C_buf.data();
+    scalar *a = A_buf.data(), *r = R_buf.data();
     acceleratorPut(A_ptrs[0], a);
     acceleratorPut(R_ptrs[0], r);
-    acceleratorPut(C_ptrs[0], c);
   }
 
   // R from a contiguous row-major nW x nV host matrix.
@@ -1080,18 +1095,30 @@ public:
                             (size_t)nW * nW * sizeof(scalar));
   }
 
-  void Multiply(void)
+  // C_s = A_s R into nS*nW*nV scalars of device memory at C.
+  void Multiply(scalar *C)
   {
+    GRID_ASSERT(C != nullptr);
+    acceleratorPut(C_ptrs[0], C);
     GridBLAS BLAS;
     BLAS.gemmBatched(GridBLAS_OP_N, GridBLAS_OP_N, nV, nS * nW, nW,
                      scalar(1.0), R_ptrs, A_ptrs, scalar(0.0), C_ptrs);
     BLAS.synchronise();
   }
 
+  // C_s = A_s R into C_buf, for Unpack.
+  void Multiply(void)
+  {
+    size_t words = (size_t)nS * nW * nV;
+    if (C_buf.size() < words) C_buf.resize(words);
+    Multiply(C_buf.data());
+  }
+
   // C_s into a contiguous row-major nW x nV host matrix.
   void Unpack(int s, scalar *host)
   {
     GRID_ASSERT(s >= 0 && s < nS);
+    GRID_ASSERT(C_buf.size() >= (size_t)nS * nW * nV);
     acceleratorCopyFromDevice(C_buf.data() + (size_t)s * nW * nV, host,
                               (size_t)nW * nV * sizeof(scalar));
   }
